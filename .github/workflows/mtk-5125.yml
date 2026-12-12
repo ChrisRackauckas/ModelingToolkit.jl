@@ -1,0 +1,43 @@
+name: Reproduce MTK 5125 at the downgrade versions
+on:
+  push:
+    branches: [test/mtk-5125-downgrade-200]
+permissions:
+  contents: read
+jobs:
+  trials:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [1, 2, 3, 4]
+    env:
+      GROUP: Initialization
+      JULIA_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      JULIA_PKG_PRECOMPILE_AUTO: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SciML/ModelingToolkit.jl
+          ref: a874c9604e6d7a5feb800c4f8a262ea8686bcff3
+          path: probe5125/MTK
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: "1.10.14"
+      - name: Install versions from downgrade job 150252851894
+        working-directory: probe5125
+        run: julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.status(mode=Pkg.PKGMODE_MANIFEST)'
+      - name: Run 50 paired trials in batch ${{ matrix.batch }}
+        working-directory: probe5125
+        shell: bash
+        run: |
+          julia --startup-file=no --project=. --check-bounds=yes --compiled-modules=no --depwarn=yes repeat.jl 50 | tee observations.log
+          test "$(grep -c '^OBS .* true ' observations.log)" = 50
+          test "$(grep -c '^OBS .* false ' observations.log)" = 50
+          ! grep '^FAIL ' observations.log
