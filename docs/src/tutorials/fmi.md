@@ -259,16 +259,47 @@ equations(sys)
 
 Note how the output `adder.out` is used in an algebraic equation of the system. We have also given
 `sys.c` a guess, expecting it to be solved for by initialization. ModelingToolkit is able to use
-FMUs in initialization to solve for initial states. For a solver that needs a Jacobian
-through a Model Exchange FMU, select finite differences.
+FMUs in initialization to solve for initial states. A stiff solver such as `Rodas5P()` can
+use its default forward-mode differentiation for this system.
 
 ```@example fmi
 prob = ODEProblem(
     sys, [sys.adder.c => 2.0, sys.a => 1.0, sys.b => 1.0, sys.adder.value => 2.0],
     (0.0, 1.0)
 )
-solve(prob, Rodas5P(autodiff = AutoFiniteDiff()))
+solve(prob, Rodas5P())
 ```
+
+For Model Exchange, the solver differentiates through continuous state derivatives and
+live outputs within a continuous mode. Output derivatives are computed when a
+solver expression indexes those outputs. Constants have zero tangent and are
+excluded from FMI directional derivative queries.
+
+ModelingToolkit uses native directional derivatives for states and continuous
+inputs when both the Model Exchange interface and the importer advertise
+support. An FMU with both interfaces can report different
+capabilities for Co-Simulation and Model Exchange. If the importer reports no support,
+ModelingToolkit estimates partials using centered differences. It varies one active
+coordinate at a time, rounding inputs to their FMI precision. The initial sampling
+step targets at least 64 increments of the output at unit slope, subject to a local
+step limit. For states and inputs, the step accounts for the spacing of
+representable values at the current coordinate. The largest initial perturbation
+is 1/8 in that coordinate's units. Outputs with large offsets or lower precision
+use separate steps so they do not reduce the resolution of other estimates.
+
+Time differentiation requires a forward solve. Samples stay within the solve
+interval and strictly before the next scheduled event. Each numerical estimate
+compares slopes at two step sizes. Trial points that cross an event indicator
+are discarded before reading derivatives and outputs, and the calculation
+retries with a smaller step. A `DomainError` signals insufficient time for two
+distinct forward samples, failure to resolve a local slope, or an output too coarse
+for the estimate. Numerical estimates assume smooth behavior at the sampled scale.
+Rapid variations between samples can affect accuracy. A small slope that rounds
+to zero at both step sizes can be indistinguishable from a constant output.
+
+These are first-order derivatives within a continuous mode. Discrete inputs stay
+fixed during sampling. Differentiating through events, saved output history, FMU
+parameters or initialization is unsupported.
 
 CoSimulation FMUs follow a nearly identical process. Since CoSimulation FMUs operate using callbacks,
 after triggering the callbacks and altering the discrete state the algebraic equations may no longer

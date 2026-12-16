@@ -299,8 +299,15 @@ outputs are updated at events. An FMU without continuous states gets a placehold
 After a solve with FMI events or supplied solver callback affects, continuous outputs
 other than the FMU's states are replayed at saved times, including saved sides of events.
 Use `saveat` to request additional times.
-Use a finite-difference solver option such as `Rodas5P(autodiff = AutoFiniteDiff())` for
-solvers that need derivatives through a Model Exchange FMU.
+Forward-mode solvers such as `Rodas5P()` can differentiate continuous state derivatives
+and live outputs with respect to states, continuous inputs and time. ModelingToolkit
+uses FMI directional derivatives for states and inputs when both the Model Exchange
+interface and the importer advertise them. Otherwise it uses centered differences
+with separate steps for each coordinate and output precision. Time differentiation
+requires a forward solve and two samples before the next scheduled event.
+Insufficient sampling resolution can raise a `DomainError`. These are first-order
+derivatives within a continuous mode. Discrete inputs stay fixed. Differentiation through
+initialization, parameter changes, events and saved output history is unsupported.
 
 Parameters default to their FMU start values. By default, supply continuous state values
 in the problem map or determine them with initialization equations on the system or problem.
@@ -1405,6 +1412,8 @@ Base.copy(history::MEOutputHistory) = history
 
 has_me_output_history(history::MEOutputHistory) = history.eventful || history.native_affect_ran
 
+include("fmi_forward.jl")
+
 struct MEOutputs
     count::Int
 end
@@ -1423,6 +1432,9 @@ function (::MEOutputs)(wrapper, states, inputs, params, time, epoch, phase, hist
             end
         end
         return sample.outputs
+    end
+    if me_forward_required(states, inputs, params, time)
+        return me_forward(wrapper, states, inputs, params, time; outputs_only = true)
     end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
     get_instance_ME!(wrapper, inputs, params, time)
@@ -1912,8 +1924,11 @@ for continuous state derivatives and output variables respectively. Needs to be 
 callable struct to enable symbolic registration with an inferred return size.
 """
 function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
-        states, inputs, params, t
+        states, inputs, params, t; trial_from = nothing
     )
+    if me_forward_required(states, inputs, params, t)
+        return me_forward(wrapper, states, inputs, params, t)
+    end
     states, inputs, params = as_fmi_vector(states), as_fmi_vector(inputs), as_fmi_vector(params)
     get_instance_ME!(wrapper, inputs, params, t)
 
@@ -1921,11 +1936,15 @@ function (wrapper::Union{FMI2InstanceWrapper, FMI3InstanceWrapper})(
     outputs_buffer = wrapper.outputs_buffer
     @assert length(states_buffer) == length(states)
     sync_me_point!(wrapper, states, inputs, t)
+    if !isnothing(trial_from)
+        get_event_indicators!(wrapper)
+        me_same_mode(trial_from, wrapper.event_indicators) || return nothing
+    end
     # OpenModelica FMUs can clear their update flag when computing derivatives alone.
     get_values!(outputs_buffer, wrapper, wrapper.outputs)
     get_values!(wrapper.discrete_outputs_buffer, wrapper, wrapper.discrete_outputs)
     isempty(states_buffer) || get_derivatives!(wrapper, states_buffer)
-    get_event_indicators!(wrapper)
+    isnothing(trial_from) && get_event_indicators!(wrapper)
     ns, no = length(states_buffer), length(outputs_buffer)
     nd, ne = length(wrapper.discrete_outputs_buffer), length(wrapper.event_indicators)
     wrapper.res_buffer[1:ns] .= states_buffer
