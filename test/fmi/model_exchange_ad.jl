@@ -143,15 +143,27 @@ end
     slope = DI.derivative(v -> sample(fast, 0.0, v, 0.0), backend, 1.0)
     @test slope ≈ [1000.0, 0.0, 0.0] rtol = 1.0e-7
 
-    pivot = Float64(prevfloat(Float32(131072)))
-    asymmetric = MixedPrecisionProbe(;
-        input_split = fast.input_split,
-        evaluate = z -> begin
-            δ = Float64(Float32(z)) - pivot
-            [δ + δ^2, 0.0, 0.0]
+    for direction in (-1.0, 1.0)
+        edge = direction * Float64(prevfloat(Float32(131072)))
+        for (pivot, degree) in ((edge, 2), (edge, 3), (direction * 2.0^20, 2))
+            asymmetric = MixedPrecisionProbe(;
+                input_split = fast.input_split,
+                evaluate = z -> begin
+                    δ = Float64(Float32(z)) - pivot
+                    [δ + δ^degree, 0.0, 0.0]
+                end
+            )
+            @test DI.derivative(v -> first(sample(asymmetric, 0.0, v, 0.0)), backend, pivot) == 1.0
         end
-    )
-    @test DI.derivative(v -> first(sample(asymmetric, 0.0, v, 0.0)), backend, pivot) == 1.0
+
+        function guarded(v, _)
+            δ = only(v) - direction
+            direction * δ < 1.5 * eps(1.0f0) || return nothing
+            return [δ + δ^2]
+        end
+        groups = [(cbrt(eps(Float64)), [1], [eps(0.0)])]
+        @test only(MEExt.me_centered_column(guarded, [direction], 1, Float32, groups, [0.0])) == 1.0
+    end
 
     shifted = MixedPrecisionProbe(;
         evaluate = z -> [(z - 1.0e8) / hypot(1.0, z - 1.0e8), 0.0, 0.0]

@@ -109,6 +109,11 @@ function me_centered_column(sample, values, i, precision, groups, base)
         estimate = fill(NaN, length(rows))
         for _ in 1:64
             plus[i], minus[i] = precision(v + h), precision(v - h)
+            # At a power of two, halving can round one endpoint to the center
+            # while the nearest neighbors still give a smaller stencil.
+            if !isnothing(previous) && (plus[i] == v || minus[i] == v)
+                plus[i], minus[i] = nextfloat(v), prevfloat(v)
+            end
             a, b = v - minus[i], plus[i] - v
             product = a * b
             a > 0 && b > 0 && product < previous_product || break
