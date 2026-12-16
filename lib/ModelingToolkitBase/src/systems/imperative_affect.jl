@@ -1,5 +1,5 @@
 """
-    ImperativeAffect(f::Function; modified::NamedTuple, observed::NamedTuple, ctx)
+    ImperativeAffect(f; modified::NamedTuple, observed::NamedTuple, ctx, prepare = nothing)
 
 `ImperativeAffect` is a helper for writing affect functions that will compute observed values and
 ensure that modified values are correctly written back into the system. The affect function `f` needs to have
@@ -26,6 +26,18 @@ The NamedTuple returned from `f` includes the values to be written back to the s
 Where we use Setfield to copy the tuple `m` with a new value for `x`, then return the modified value of `m`. All values updated by the tuple must have names originally declared in
 `modified`; a runtime error will be produced if a value is written that does not appear in `modified`. The user can dynamically decide not to write a value back by not including it
 in the returned tuple, in which case the associated field will not be updated.
+
+For a component that needs saved observations, `prepare(f, observe, setters)` returns
+`(affect, adapt)` at compilation. The callable `affect` takes the same four arguments as
+`f`. It can use `observe(u, p, t)` to read current observations and `observe(sol, i)` to
+replay the discrete clocks at saved index `i`. With `live_parameters = integrator.p` the
+latter uses current ordinary parameters and replays discrete ones on a copy. `setters`
+is the named tuple of modified-variable setters. For an untimed discrete event, `adapt`
+can wrap the solver callback supplied to the problem. For an `ODEProblem`, it also wraps
+the callback supplied to `solve` or `init`. Return `nothing` for no adaptation.
+An optional third result controls the order of this untimed discrete event in an
+`ODEProblem`. The default, `:default`, keeps the event before callbacks passed to `solve`
+or `init`. Return `:after_callbacks` to run it after the supplied callbacks.
 """
 struct ImperativeAffect
     f::Any
@@ -42,10 +54,10 @@ function ImperativeAffect(
         observed::NamedTuple = NamedTuple{()}(()),
         modified::NamedTuple = NamedTuple{()}(()),
         ctx = nothing,
-        skip_checks = false
+        skip_checks = false, prepare = nothing
     )
     return ImperativeAffect(
-        f,
+        isnothing(prepare) ? f : AffectFactory(f, prepare),
         collect(values(observed)), collect(keys(observed)),
         collect(values(modified)), collect(keys(modified)),
         ctx, skip_checks
@@ -219,15 +231,15 @@ function check_assignable(sys, sym)
     end
 end
 
-function solution_index_parameter_values(sol, i, partitions = nothing)
+function solution_index_parameter_values(sol, i, partitions = nothing; live_parameters = nothing)
     if SymbolicIndexingInterface.is_parameter_timeseries(sol) != SymbolicIndexingInterface.Timeseries()
         if partitions !== nothing && !isempty(partitions)
             throw(ArgumentError("Discrete observation replay requires saved discrete parameters"))
         end
-        return parameter_values(sol)
+        return isnothing(live_parameters) ? parameter_values(sol) : live_parameters
     end
     discs = SymbolicIndexingInterface.get_parameter_timeseries_collection(sol)
-    ps = parameter_values(discs)
+    ps = isnothing(live_parameters) ? parameter_values(discs) : SciMLBase.unwrap_parameters(live_parameters)
     partition_indices = isnothing(partitions) ? eachindex(discs) : partitions
     isempty(partition_indices) && return ps
     storage = discrete_save_storage(discs)
@@ -330,19 +342,42 @@ struct AffectObservations{F, Names, Partitions, States} <: Function
     missing_discrete_history::Bool
 end
 
+struct AffectFactory{F, P}
+    f::F
+    prepare::P
+end
+
+struct PreparedAffect{F, A}
+    f::F
+    adapt::A
+    after_callbacks::Bool
+end
+
+(a::PreparedAffect)(m, o, ctx, integrator) = a.f(m, o, ctx, integrator)
+
 prepare_imperative_affect(build_observed_at, f) = f
+prepare_imperative_affect(build_observed_at, f, setters) = prepare_imperative_affect(build_observed_at, f)
+function prepare_imperative_affect(build_observed_at, factory::AffectFactory, setters)
+    result = factory.prepare(factory.f, build_observed_at(), setters)
+    length(result) in (2, 3) || throw(ArgumentError("`prepare` must return (affect, adapt) or (affect, adapt, order)"))
+    order = length(result) == 3 ? result[3] : :default
+    order === :default || order === :after_callbacks ||
+        throw(ArgumentError("The prepared affect order must be `:default` or `:after_callbacks`"))
+    return PreparedAffect(result[1], result[2], order === :after_callbacks)
+end
 
 @inline function (observed_at::AffectObservations)(u, p, t)
     return NamedTuple{unval(observed_at.names)}(observed_at.f(u, p, t))
 end
 
-function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolution, i::Integer)
+function (observed_at::AffectObservations)(
+        sol::SciMLBase.AbstractTimeseriesSolution, i::Integer; live_parameters = nothing
+    )
     check_saved_states(sol, observed_at.states)
     if observed_at.missing_discrete_history
         throw(ArgumentError("Observation replay requires a saved partition for each observed discrete parameter"))
     end
-    # Time-independent parameters used by the reader must stay constant throughout the solve.
-    p = solution_index_parameter_values(sol, i, observed_at.partitions)
+    p = solution_index_parameter_values(sol, i, observed_at.partitions; live_parameters)
     return observed_at(state_values(sol, i), p, current_time(sol)[i])
 end
 
@@ -658,14 +693,6 @@ function compile_functional_affect(
     obs_exprs = Symbolics.scalarize.(obs_exprs)
     obs_fun = build_explicit_observed_function(sys, obs_exprs, opts; output_type = Tuple)
     obs_names = Val((obs_syms...,))
-    user_affect = prepare_imperative_affect(func(affect)) do
-        obs_deps = observation_dependencies(sys, obs_exprs)
-        partitions, missing_history = discrete_replay_requirements(sys, obs_deps)
-        return AffectObservations(
-            obs_fun, obs_names, partitions, state_dependency_ranges(sys, obs_deps), missing_history
-        )
-    end
-
     # okay so now to generate the stuff to assign it back into the system
     mod_names = (mod_syms...,)
     mod_og_val_fun = build_explicit_observed_function(
@@ -673,6 +700,13 @@ function compile_functional_affect(
     )
 
     upd_funs = NamedTuple{mod_names}(Tuple(setu(sys, sym) for sym in mod_exprs))
+    user_affect = prepare_imperative_affect(func(affect), upd_funs) do
+        obs_deps = observation_dependencies(sys, obs_exprs)
+        partitions, missing_history = discrete_replay_requirements(sys, obs_deps)
+        return AffectObservations(
+            obs_fun, obs_names, partitions, state_dependency_ranges(sys, obs_deps), missing_history
+        )
+    end
     hook_free_upd_funs = NamedTuple{mod_names}(
         Tuple(compile_hook_free_setter(sys, sym) for sym in mod_exprs)
     )

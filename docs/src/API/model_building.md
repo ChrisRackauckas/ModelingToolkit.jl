@@ -218,6 +218,22 @@ section of the documentation. User-defined functions can be used via `Imperative
 ModelingToolkit.ImperativeAffect
 ```
 
+Components that need to revisit observations at saved indices can pass `prepare` to
+`ImperativeAffect`. During callback compilation, `prepare(f, observe, setters)` returns
+a four-argument affect and an optional function that wraps the supplied solver callback.
+For an untimed discrete event in an `ODEProblem`, the function wraps callbacks passed to
+the problem and to `solve` or `init`. These problems set `erase_callbacks = false` so that
+the solver can apply the wrapper when it merges callbacks. The event keeps its ordinary
+position before callbacks passed to `solve` or `init`. A component that needs to read
+their effects can return `(affect, adapt, :after_callbacks)` from `prepare`. The two-value
+return is equivalent to `(affect, adapt, :default)`.
+The affect can retain `observe` to read `observe(sol, i)` at a saved solution index,
+including each side of a discontinuity. The reader requires the original solution with the
+relevant states and discrete parameter history saved. To use the current values of ordinary
+parameters and the saved values of discrete parameters together, call
+`observe(sol, i; live_parameters = integrator.p)`. Do this before the next change to an
+ordinary parameter whose current value contributes to the observation.
+
 ### Internal event helper
 
 ```@docs

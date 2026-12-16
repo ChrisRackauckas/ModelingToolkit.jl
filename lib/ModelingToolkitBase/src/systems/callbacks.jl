@@ -1747,6 +1747,26 @@ merge_cb(::Nothing, x) = merge_cb(x, nothing)
 merge_cb(x, ::Nothing) = x
 merge_cb(x, y) = CallbackSet(x, y)
 
+struct PreparedCallbacks{C, D, A} <: SciMLBase.DECallback
+    callbacks::C
+    after_callbacks::D
+    adapters::A
+end
+
+Base.isempty(::PreparedCallbacks) = false
+
+function SciMLBase.split_callbacks(cs, ds, prepared::PreparedCallbacks, supplied...)
+    cs, ds = SciMLBase.split_callbacks(cs, ds, prepared.callbacks)
+    for callback in supplied
+        callback === nothing && continue
+        for adapt in prepared.adapters
+            callback = adapt(callback)
+        end
+        cs, ds = SciMLBase.split_callbacks(cs, ds, callback)
+    end
+    return SciMLBase.split_callbacks(cs, ds, prepared.after_callbacks...)
+end
+
 """
     process_events(sys; callback, tspan, kwargs...) -> Union{Nothing, AbstractCallback, CallbackSet}
 
@@ -1767,10 +1787,28 @@ Returns `nothing` if `sys` has no events and `callback` is `nothing`.
 # See also
 [`generate_continuous_callbacks`](@ref), [`generate_discrete_callbacks`](@ref)
 """
-function process_events(sys; callback = nothing, tspan = nothing, kwargs...)
+function process_events(sys; callback = nothing, tspan = nothing, adapt_solve_callbacks = false, kwargs...)
     contin_cbs = generate_continuous_callbacks(sys; kwargs...)
     discrete_cbs = generate_discrete_callbacks(sys; tspan, kwargs...)
+    adapters = ()
+    after = ()
+    if discrete_cbs !== nothing
+        for (i, cb) in enumerate(discrete_cbs)
+            affect = cb.affect!
+            affect isa FunctionalAffect && affect.user_affect isa PreparedAffect || continue
+            affect.user_affect.after_callbacks && (after = (after..., i))
+            adapt = affect.user_affect.adapt
+            adapt === nothing && continue
+            callback === nothing || (callback = adapt(callback))
+            adapters = (adapters..., adapt)
+        end
+    end
     cb = merge_cb(contin_cbs, callback)
+    if adapt_solve_callbacks && (!isempty(adapters) || !isempty(after))
+        deferred = map(i -> discrete_cbs[i], after)
+        deleteat!(discrete_cbs, after)
+        return PreparedCallbacks(CallbackSet(cb, discrete_cbs...), deferred, adapters)
+    end
     return (discrete_cbs === nothing) ? cb : CallbackSet(cb, discrete_cbs...)
 end
 

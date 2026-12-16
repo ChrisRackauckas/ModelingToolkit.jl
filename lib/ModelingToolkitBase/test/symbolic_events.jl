@@ -2330,6 +2330,80 @@ end
     @test_throws MethodError compiled(SciMLBase.init(prob, Tsit5()))
 end
 
+@testset "Prepared affects replay clocks with caller-provided ordinary parameters" begin
+    @variables x(t) = 0.0
+    @parameters a = 1.0
+    @discretes p(t) = 10.0
+    reader = Ref{Any}()
+    adapted = Ref{Any}()
+    function prepare(f, observe, setters)
+        reader[] = observe
+        function adapt(cb)
+            adapted[] = cb
+            return cb
+        end
+        return f, adapt
+    end
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (;); prepare, observed = (; total = a + p)
+    )
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 20.0); modified = (; p)
+    )
+    events = [
+        SymbolicDiscreteCallback([0.25], writer),
+        SymbolicDiscreteCallback(x < 0, observer),
+    ]
+    @mtkcompile sys = System([D(x) ~ a + p], t, [x], [a, p]; discrete_events = events)
+    callback = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    prob = ODEProblem(sys, [], (0.0, 0.5); callback)
+    sol = solve(prob, Tsit5())
+    @test SciMLBase.successful_retcode(sol)
+    @test adapted[] === callback
+    extra = SciMLBase.DiscreteCallback((u, t, integ) -> false, identity)
+    @test SciMLBase.successful_retcode(solve(prob, Tsit5(); callback = extra))
+    @test adapted[] === extra
+    live = copy(prob.p)
+    setp(sys, a)(live, 3.0)
+    setp(sys, p)(live, 40.0)
+    start_idx, end_idx = firstindex(sol.t), lastindex(sol.t)
+    @test reader[](sol, start_idx; live_parameters = live).total == 13.0
+    @test reader[](sol, end_idx; live_parameters = live).total == 23.0
+    @test reader[](sol, start_idx).total == 11.0
+    @test getp(sys, p)(live) == 40.0
+end
+
+@testset "Prepared affects preserve callback order unless requested ($order)" for order in
+    (nothing, :identity, :default, :after_callbacks, :invalid)
+    @variables x(t) = 0.0
+    @discretes p(t) = 0.0 q(t) = 0.0
+    function prepare(f, observe, setters)
+        return order === :identity ? (f, identity) : (f, identity, order)
+    end
+    writer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; p = 1.0); modified = (; p)
+    )
+    observer = ModelingToolkitBase.ImperativeAffect(
+        (m, o, ctx, integ) -> (; q = o.p); modified = (; q), observed = (; p),
+        prepare = order === nothing ? nothing : prepare
+    )
+    events = [SymbolicDiscreteCallback([0.02], writer), SymbolicDiscreteCallback(t >= 0.02, observer)]
+    @mtkcompile sys = System([D(x) ~ p + q], t, [x], [p, q]; discrete_events = events)
+    if order === :invalid
+        @test_throws ArgumentError ODEProblem(sys, [], (0.0, 0.04))
+        continue
+    end
+    get_p, get_q = getp(sys, p), getp(sys, q)
+    seen = Ref((NaN, NaN))
+    callback = SciMLBase.DiscreteCallback(
+        (u, t, integ) -> t == 0.02, integ -> (seen[] = (get_p(integ), get_q(integ)))
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.04))
+    sol = solve(prob, Tsit5(); dt = 0.01, adaptive = false, callback)
+    @test SciMLBase.successful_retcode(sol)
+    @test seen[] == (1.0, order === :after_callbacks ? 0.0 : 1.0)
+end
+
 @testset "saved-index observations preserve coincident affect phases" begin
     @variables phase_x(t) = 1.0 [irreducible = true]
     @discretes phase_p(t) = 1.0
