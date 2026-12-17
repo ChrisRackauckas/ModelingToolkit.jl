@@ -23,7 +23,7 @@ using Reexport: Reexport, @reexport
     # ONLY here for the invalidations
     import REPL
     using OffsetArrays: Origin
-    import BlockArrays: BlockedArray, Block, blocksize, blocksizes
+    import BlockArrays: BlockedArray, Block, blocksize, blocksizes, findblock
     import BandedMatrices: BandedMatrices, BandedMatrix, bandwidths
 end
 
@@ -516,6 +516,7 @@ const set_scalar_metadata = setmetadata
 @public continuous_events_toplevel, discrete_events_toplevel, assertions, is_alg_equation
 @public is_diff_equation, Equality
 @public FunctionalAffect, without_parameter_hooks, functional_affect_parts, EMPTY_AFFECT
+@public records_state_saves, save_boundary_state!
 @public inputs, outputs, bound_inputs, unbound_inputs, bound_outputs
 @public unbound_outputs, is_bound
 @public AbstractSystem, CheckAll, CheckNone, CheckComponents, CheckUnits

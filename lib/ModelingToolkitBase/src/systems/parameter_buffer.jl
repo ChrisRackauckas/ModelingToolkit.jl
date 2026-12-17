@@ -1107,15 +1107,32 @@ mutable struct TrackedDiscreteStorage{T, S, V, Time}
     buffers::T
     save_times::Union{Nothing, Vector{Time}}
     positions::Vector{Vector{Int}}
-    slot_values::Dict{Tuple{Int, Int}, V}
+    slot_values::Dict{Tuple{Int, Int}, Union{Nothing, V}}
     initial_values::S
+    tspan::Tuple{Time, Time}
+    boundary_start::Int
+    initializing::Bool
+    boundary_clocks::BitSet
+    boundary_pending::Dict{Tuple{Int, Int}, V}
+    step_slot::Int
+    step_values::Vector{Union{Nothing, V}}
+    finalizer_clocks::BitSet
+    initialized_clocks::BitSet
+    resuming::Bool
+    segment_start::Int
+    restart_counts::Union{Nothing, Vector{Int}}
+    continuations::Vector{Tuple{Int, Vector{Int}}}
+    continuation_values::Dict{Tuple{Int, Int}, V}
 
     function TrackedDiscreteStorage(
-            buffers::T, initial_values::S, ::Type{V}, ::Type{Time}
-        ) where {T, S, V, Time}
+            buffers::T, initial_values::S, ::Type{V}, tspan
+        ) where {T, S, V}
+        Time = eltype(tspan)
         return new{T, S, V, Time}(
             buffers, nothing, [Int[] for _ in eachindex(buffers)],
-            Dict{Tuple{Int, Int}, V}(), initial_values
+            Dict{Tuple{Int, Int}, Union{Nothing, V}}(), initial_values, (first(tspan), last(tspan)), 0, false, BitSet(),
+            Dict{Tuple{Int, Int}, V}(), 0, Union{Nothing, V}[], BitSet(), BitSet(), false, 1, nothing, Tuple{Int, Vector{Int}}[],
+            Dict{Tuple{Int, Int}, V}()
         )
     end
 end
@@ -1148,46 +1165,361 @@ function track_discrete_save_times!(storage::TrackedDiscreteStorage{T, S, V, Tim
     return storage.save_times === times
 end
 
-# Value providers other than integrators have no discrete saves to precede
-capture_discrete_values!(provider, partitions, endpoint = nothing) = nothing
+function discrete_snapshot(storage, i, ts_idx, j)
+    key = (i, ts_idx)
+    if haskey(storage.slot_values, key)
+        value = storage.slot_values[key]
+        value === nothing && throw(ArgumentError("Discrete observation replay requires a clock snapshot for each forced save in partition $ts_idx"))
+        return value
+    end
+    # The transform can read its own saves before returning. Its first
+    # successful write establishes the pending history on this clock.
+    if ts_idx in storage.boundary_clocks && haskey(storage.boundary_pending, key)
+        return storage.boundary_pending[key]
+    end
+    # An initializer can change parameters without emitting a clock sample.
+    # Its value remains in force until the next sample or a new segment.
+    k = searchsortedlast(storage.continuations, (i,); by = first)
+    iszero(k) && return nothing
+    # A clock-only save at the end of the last run can point at exactly this slot.
+    # Only samples appended after the continuation can supersede its snapshot.
+    slot, counts = storage.continuations[k]
+    (i == slot || j > counts[ts_idx]) && return nothing
+    key = (slot, ts_idx)
+    return get(storage.continuation_values, key, get(storage.slot_values, key, nothing))
+end
 
-function capture_discrete_values!(integ::SciMLBase.DEIntegrator, partitions, endpoint = nothing)
-    isempty(partitions) && return
+integrator_discrete_storage(provider) = nothing
+function integrator_discrete_storage(integ::SciMLBase.DEIntegrator)
     if hasproperty(integ, :opts)
         opts = integ.opts
-        hasproperty(opts, :save_discretes) && !opts.save_discretes && return
+        hasproperty(opts, :save_discretes) && !opts.save_discretes && return nothing
     end
+    return discrete_save_storage(SciMLBase.get_sol(integ))
+end
+
+"""
+    records_state_saves(integ)
+
+Return whether the solver reports each appended state to [`save_boundary_state!`](@ref).
+The default is `false`. Solver extensions that implement this protocol can preserve
+the order of forced saves even when a callback changes the same parameter twice
+at a single time.
+"""
+records_state_saves(integ) = false
+records_state_saves(::SciMLBase.DEIntegrator{<:JumpProcesses.SSAStepper}) = true
+
+function JumpProcesses.save_discrete_state!(::AbstractSystem, integ, i, phase)
+    # A regular jump inside solve! will advance before the finalizers run.
+    # Avoid copying every clock for each such step.
+    phase === :advance && return
+    return save_boundary_state!(integ, i, phase === :finalize)
+end
+
+# Keep the entry values of clocks without a sample. Solvers without a
+# state-save hook also need to detect replacements of previously saved values.
+function boundary_inputs(storage::TrackedDiscreteStorage{T, S, V}, integ, partitions) where {T, S, V}
+    inputs = Dict{Int, V}()
+    sol = SciMLBase.get_sol(integ)
+    declared = partitions isa NamedTuple ? Iterators.flatten(partitions) : partitions
+    for i in eachindex(storage)
+        is_full_discrete_partition(storage[i]) || continue
+        i in storage.finalizer_clocks && continue
+        # A concurrent solve may be writing the same parameter buffer. A
+        # change to an unrelated clock is not evidence of a write on this solve.
+        i in declared || continue
+        records_state_saves(integ) && !isempty(storage.positions[i]) && continue
+        value = SciMLBase.get_saveable_values(sol, parameter_values(integ), i)
+        value === nothing || (inputs[i] = value)
+    end
+    return inputs
+end
+
+function finish_boundary_saves!(storage, integ, inputs)
+    sol = SciMLBase.get_sol(integ)
+    slots = storage.boundary_start:lastindex(current_time(sol))
+    for (clock, before) in inputs
+        clock in storage.boundary_clocks && continue
+        # A replacement may write through an alias and even restore its
+        # original value after a forced save. Keep each slot's own snapshot.
+        changed(value) = value !== nothing && !isequal(value.x, before.x)
+        if changed(SciMLBase.get_saveable_values(sol, parameter_values(integ), clock)) ||
+                any(i -> changed(get(storage.boundary_pending, (i, clock), nothing)), slots)
+            push!(storage.boundary_clocks, clock)
+        end
+    end
+    for (key, value) in storage.boundary_pending
+        last(key) in storage.boundary_clocks && (storage.slot_values[key] = value)
+    end
+    return nothing
+end
+
+function record_initializer_write!(storage, integ, partitions)
+    sol = SciMLBase.get_sol(integ)
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return
+    # A confirmed initializer establishes history on this solution even
+    # without a clock sample. Erasing the solution creates fresh storage.
+    union!(storage.initialized_clocks, partitions)
+    if storage.resuming || isempty(times)
+        # The first state of the segment has yet to be appended.
+        storage.resuming = true
+        return
+    end
+    # A save before the write keeps its own value. Associate the update
+    # with subsequent states and count the clock samples at the write, so a
+    # sample taken earlier in this same initializer cannot supersede it.
+    slot = lastindex(times)
+    if isempty(storage.continuations) || first(last(storage.continuations)) != slot
+        push!(storage.continuations, (slot, length.(storage.positions)))
+    end
+    counts = last(last(storage.continuations))
+    for clock in partitions
+        is_full_discrete_partition(storage[clock]) || continue
+        value = SciMLBase.get_saveable_values(sol, parameter_values(integ), clock)
+        value === nothing && continue
+        counts[clock] = length(storage.positions[clock])
+        storage.continuation_values[(slot, clock)] = value
+    end
+    return
+end
+
+# A transform may set an additional clock through the integrator. Identify
+# the partition on this solution before the setter mutates its buffer.
+function SymbolicIndexingInterface.set_parameter!(
+        integ::SciMLBase.DEIntegrator, value, idx::ParameterIndex{SciMLStructures.Discrete}
+    )
+    ps = SciMLBase.unwrap_parameters(parameter_values(integ))
+    storage = integrator_discrete_storage(integ)
+    if storage !== nothing && storage.boundary_start > 0 && ps isa MTKParameters
+        buf, offset = idx.idx
+        clock = Int(findblock(axes(ps.discrete[buf], 1), offset))
+        capture_discrete_values!(integ, (clock,))
+        result = SymbolicIndexingInterface.set_parameter!(ps, value, idx)
+        confirm_discrete_write!(storage, integ, (clock,))
+        return result
+    end
+    return SymbolicIndexingInterface.set_parameter!(ps, value, idx)
+end
+
+# A discrete callback can terminate at any step, even between scheduled stops.
+# Reuse the last step's buffer on advance. Only a second save, a sample or
+# a callback at the same time needs to keep the earlier values.
+function record_step_values!(storage, integ, ps)
+    values = storage.step_values
+    isempty(values) && fill!(resize!(values, length(storage)), nothing)
+    for clock in eachindex(storage)
+        is_full_discrete_partition(storage[clock]) || continue
+        value = values[clock]
+        if value !== nothing && ps isa MTKParameters
+            for (dest, src) in zip(value.x, ps.discrete)
+                copy_step_block!(dest, view(src, Block(clock)))
+            end
+        else
+            values[clock] = SciMLBase.get_saveable_values(SciMLBase.get_sol(integ), ps, clock)
+        end
+    end
+    return
+end
+
+copy_step_block!(dest, src) = copyto!(dest, src)
+function copy_step_block!(dest, src::AbstractVector{<:AbstractArray})
+    for j in eachindex(dest, src)
+        if dest[j] isa Array && axes(dest[j]) == axes(src[j])
+            copyto!(dest[j], src[j])
+        else
+            dest[j] = copy(src[j])
+        end
+    end
+    return dest
+end
+
+function preserve_step_values!(storage, times, time)
+    i = storage.step_slot
+    iszero(i) && return
+    times[i] == time || return
+    for (clock, value) in pairs(storage.step_values)
+        value === nothing || (storage.boundary_pending[(i, clock)] = value)
+    end
+    # The pending values now own their buffers.
+    empty!(storage.step_values)
+    storage.step_slot = 0
+    return
+end
+
+"""
+    save_boundary_state!(integ, i, finalizing)
+
+Record the discrete parameter values needed to replay the solution at saved
+index `i`. Solver extensions call this immediately after appending the state,
+before any further writes to the live parameters. Pass `finalizing = true`
+for the automatic endpoint and for forced saves during finalization.
+Solvers can append the endpoint before or after their finalizers.
+
+Report a regular save if a callback can terminate the solve at that step.
+The reader keeps its values provisionally until the solver advances.
+
+On a restart that retains the solution, call this with `i = nothing` and
+`finalizing = false` before restarting callbacks. A repeated time alone
+cannot distinguish a continuation from two forced saves in the same solve.
+"""
+function save_boundary_state!(integ, i, finalizing)
     sol = SciMLBase.get_sol(integ)
     storage = discrete_save_storage(sol)
     storage === nothing && return
+    if i === nothing
+        # A retained restart can interrupt an earlier continuation without
+        # finalizing it. Its first saved slot starts a new parameter history.
+        storage.resuming = true
+        storage.segment_start = lastindex(current_time(sol)) + 1
+        storage.restart_counts = length.(storage.positions)
+        storage.step_slot = 0
+        empty!(storage.boundary_pending)
+        empty!(storage.finalizer_clocks)
+        return
+    end
     times = current_time(sol)
-    time = current_time(integ)
-    endpoint !== nothing || (!isempty(times) && last(times) == time) || return
+    time = times[i]
     track_discrete_save_times!(storage, times) || return
+    preserve_step_values!(storage, times, time)
+    storage.step_slot = 0
+    if !isempty(storage.boundary_pending) && i > storage.segment_start && time != times[i - 1]
+        empty!(storage.boundary_pending)
+    end
+    at_start = !isempty(storage.continuations) && !finalizing &&
+        times[first(last(storage.continuations))] == time
+    if storage.resuming || at_start
+        # Every forced save at the start has its own value. The last of them
+        # supplies later slots until a clock sample takes over.
+        push!(storage.continuations, (i, length.(storage.positions)))
+        storage.resuming = false
+    elseif iszero(storage.boundary_start) && !finalizing && time != first(storage.tspan)
+        # An interpolated saveat point cannot be the endpoint of this step.
+        time == current_time(integ) || return
+        if time != last(storage.tspan)
+            # Specialize the copy loop on the concrete parameter buffers.
+            record_step_values!(storage, integ, SciMLBase.unwrap_parameters(parameter_values(integ)))
+            storage.step_slot = i
+            return
+        end
+    end
+    ps = parameter_values(integ)
+    for ts_idx in eachindex(storage)
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        # A retained restart keeps the clock history. The first state
+        # of the new segment snapshots its own live value below.
+        known = !isempty(storage.positions[ts_idx]) || ts_idx in storage.initialized_clocks
+        value = SciMLBase.get_saveable_values(sol, ps, ts_idx)
+        value === nothing && continue
+        # A forced state save alone supplies no evidence for a missing clock.
+        # Keep its snapshot private until a write establishes that history.
+        if !known && !(ts_idx in storage.boundary_clocks) &&
+                !(ts_idx in storage.finalizer_clocks)
+            storage.boundary_pending[(i, ts_idx)] = value
+        else
+            storage.slot_values[(i, ts_idx)] = value
+        end
+    end
+    return
+end
+
+# Without a state-save hook, sample the latest save on return from the
+# transform and immediately before each call to the compiled affect.
+function capture_finalizer_endpoint!(storage, integ, partitions)
+    isempty(partitions) && return
+    sol = SciMLBase.get_sol(integ)
+    times = current_time(sol)
+    track_discrete_save_times!(storage, times) || return
+    slot = lastindex(times)
+    if slot < storage.boundary_start
+        # A later solver callback can still append another endpoint at this
+        # time. Only that next slot may observe the unsaved finalizer write.
+        slot = storage.boundary_start
+    elseif times[slot] != current_time(integ)
+        return
+    end
+    for ts_idx in partitions
+        is_full_discrete_partition(storage[ts_idx]) || continue
+        value = SciMLBase.get_saveable_values(sol, parameter_values(integ), ts_idx)
+        value === nothing && continue
+        if slot > storage.boundary_start
+            # A solver without a hook cannot date alias writes between
+            # repeated saves, even if the buffer is restored on return.
+            for i in storage.boundary_start:slot
+                times[i] == current_time(integ) && (storage.slot_values[(i, ts_idx)] = nothing)
+            end
+            continue
+        end
+        storage.slot_values[(slot, ts_idx)] = value
+    end
+    return
+end
+
+function capture_discrete_values!(integ, partitions)
+    isempty(partitions) && return
+    storage = integrator_discrete_storage(integ)
+    storage === nothing && return
+    sol = SciMLBase.get_sol(integ)
+    times = current_time(sol)
+    if storage.boundary_start > 0
+        if !records_state_saves(integ)
+            if lastindex(times) >= storage.boundary_start
+                capture_finalizer_endpoint!(storage, integ, storage.boundary_clocks)
+            end
+            storage.boundary_start = lastindex(times) + 1
+        end
+    end
+    time = current_time(integ)
+    !isempty(times) && last(times) == time || return storage
+    track_discrete_save_times!(storage, times) || return storage
+    preserve_step_values!(storage, times, time)
     ps = parameter_values(integ)
     for ts_idx in partitions
         is_full_discrete_partition(storage[ts_idx]) || continue
-        if endpoint !== nothing
-            # A transformed finalizer can save the endpoint itself before the solver does.
-            slot = max(endpoint, lastindex(times))
-            val = SciMLBase.get_saveable_values(sol, ps, ts_idx)
-            val === nothing || (storage.slot_values[(slot, ts_idx)] = val)
-            continue
+        if records_state_saves(integ) && time == first(storage.tspan)
+            # The solver constructs its initial state separately. All later
+            # saves, including those from plain initializers, have their own
+            # snapshots. A later write cannot supply their earlier values.
+            key = (firstindex(times), ts_idx)
+            if storage.segment_start == firstindex(times) && first(times) == time &&
+                    !haskey(storage.boundary_pending, key) && !haskey(storage.slot_values, key)
+                storage.boundary_pending[key] = storage.initial_values[ts_idx]
+            end
         end
+        storage.initializing && records_state_saves(integ) && continue
         isempty(current_time(storage[ts_idx])) || continue
         val = nothing
         j = lastindex(times)
-        while j >= firstindex(times) && times[j] == time
+        while j >= storage.segment_start && times[j] == time
             key = (j, ts_idx)
-            if !haskey(storage.slot_values, key)
+            if iszero(storage.boundary_start) && haskey(storage.boundary_pending, key)
+                # A preset at the start runs as an ordinary affect. Its
+                # earlier saves may already have been made by an initializer.
+                storage.slot_values[key] = pop!(storage.boundary_pending, key)
+            elseif !haskey(storage.boundary_pending, key) && !haskey(storage.slot_values, key)
                 val === nothing && (val = SciMLBase.get_saveable_values(sol, ps, ts_idx))
                 val === nothing && break
-                storage.slot_values[key] = val
+                if iszero(storage.boundary_start)
+                    storage.slot_values[key] = val
+                else
+                    storage.boundary_pending[key] = val
+                end
             end
             j -= 1
         end
     end
-    return
+    return storage
+end
+
+# A setter may fail (for example during conversion) and the caller may catch
+# the error. Only a successful write can establish an unsampled clock.
+function confirm_discrete_write!(storage, integ, partitions)
+    if storage !== nothing && storage.boundary_start > 0
+        union!(storage.boundary_clocks, partitions)
+        storage.initializing && records_state_saves(integ) && !isempty(partitions) &&
+            record_initializer_write!(storage, integ, partitions)
+    end
+    return nothing
 end
 
 function SciMLBase.save_discretes!(
@@ -1195,6 +1527,19 @@ function SciMLBase.save_discretes!(
         skip_duplicates = false
     )
     storage = discrete_save_storage(sol)
+    if skip_duplicates && storage !== nothing && storage.restart_counts !== nothing
+        # A retained restart can initialize a clock at the previous finalizer's
+        # time. Its first changed value belongs to the new segment. Keep the
+        # old sample for earlier saves and suppress repeats within each segment.
+        partition = storage[timeseries_idx]
+        samples = state_values(partition)
+        ticks = current_time(partition)
+        if !(ticks isa AbstractRange) && is_full_discrete_partition(partition) && !isempty(samples) &&
+                length(samples) == storage.restart_counts[timeseries_idx] &&
+                isequal(last(ticks), time) && !isequal(last(samples).x, vals.x)
+            skip_duplicates = false
+        end
+    end
     result = invoke(
         SciMLBase.save_discretes!, Tuple{SciMLBase.AbstractODESolution, Any, Any, Any},
         sol, time, vals, timeseries_idx; skip_duplicates
@@ -1205,7 +1550,27 @@ function SciMLBase.save_discretes!(
         if length(positions) < length(state_values(storage[timeseries_idx]))
             # Each discrete save becomes visible at the state save after its affect.
             i = lastindex(times)
-            push!(positions, i + (isempty(times) || times[i] != time))
+            # A clock save can start a retained segment before its first state
+            # is appended, even at the exact time of the previous segment's end.
+            push!(positions, i + (storage.resuming || isempty(times) || times[i] != time))
+            preserve_step_values!(storage, times, time)
+            # A clock may be sampled only after several state saves at
+            # this time. Those states already have their own snapshots.
+            if !isempty(storage.boundary_pending)
+                for slot in i:-1:storage.segment_start
+                    times[slot] == time || break
+                    key = (slot, timeseries_idx)
+                    value = pop!(storage.boundary_pending, key, nothing)
+                    value === nothing || (storage.slot_values[key] = value)
+                end
+            end
+            # Associate the separately constructed initial state only with
+            # a first sample from its own segment. Retained restarts can
+            # begin at the very same time with entirely different values.
+            if length(positions) == 1 && storage.segment_start == firstindex(times) &&
+                    i > firstindex(times) && first(times) == time == first(storage.tspan)
+                get!(storage.slot_values, (firstindex(times), timeseries_idx), storage.initial_values[timeseries_idx])
+            end
         end
     end
     return result
@@ -1255,7 +1620,7 @@ function SciMLBase.create_parameter_timeseries_collection(
     initial_values = Tuple(
         SciMLBase.get_saveable_values(sys, ps, i) for i in 1:num_discretes
     )
-    storage = TrackedDiscreteStorage(Tuple(buffers), initial_values, partition_type, eltype(tspan))
+    storage = TrackedDiscreteStorage(Tuple(buffers), initial_values, partition_type, tspan)
     return ParameterTimeseriesCollection(storage, copy(ps))
 end
 
@@ -1284,7 +1649,7 @@ function SciMLBase.create_parameter_timeseries_collection(
     any(is_full_discrete_partition, buffers) || return collection
     fallback = SymbolicIndexingInterface.symbolic_container(sys)
     initial_values = Tuple(SciMLBase.get_saveable_values(fallback, ps, i) for i in eachindex(buffers))
-    storage = TrackedDiscreteStorage(buffers, initial_values, typeof(first(initial_values)), eltype(tspan))
+    storage = TrackedDiscreteStorage(buffers, initial_values, typeof(first(initial_values)), tspan)
     return ParameterTimeseriesCollection(storage, parameter_values(collection))
 end
 

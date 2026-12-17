@@ -58,6 +58,34 @@ end
     @test g([1.0], [2.0], p, 3.0) ≈ [7.0]
 end
 
+# Solver extensions use the same qualified hooks through either package.
+const SAVED_STATE_API = (:records_state_saves, :save_boundary_state!)
+@testset "Saved state API" begin
+    for name in SAVED_STATE_API
+        hook = getfield(ModelingToolkitBase, name)
+        @test parentmodule(hook) === ModelingToolkitBase
+        @test getfield(ModelingToolkit, name) === hook
+        # Docs.doc can return fallback text even for an undocumented function.
+        binding = Base.Docs.Binding(ModelingToolkitBase, name)
+        @test haskey(Base.Docs.meta(ModelingToolkitBase), binding)
+        @test Base.Docs.doc(hook) !== nothing
+        definitions = collect(methods(hook))
+        @test all(
+            !Base.isambiguous(a, b)
+                for (i, a) in pairs(definitions) for b in definitions[(i + 1):end]
+        )
+        for mod in (ModelingToolkitBase, ModelingToolkit)
+            @test !Base.isexported(mod, name)
+            @static if VERSION >= v"1.11"
+                @test Base.ispublic(mod, name)
+            end
+        end
+    end
+    @test ModelingToolkit.records_state_saves(nothing) === false
+    @test hasmethod(ModelingToolkit.save_boundary_state!, Tuple{Any, Int, Bool})
+    @test hasmethod(ModelingToolkit.save_boundary_state!, Tuple{Any, Nothing, Bool})
+end
+
 # The exact set of externally-owned bindings ModelingToolkit deliberately exposes as part
 # of its own public API. ModelingToolkit is a facade: `@reexport using ModelingToolkitBase`
 # pulls up the modelling layer, which in turn `@reexport`s Symbolics (and, through it,
@@ -73,6 +101,7 @@ const REEXPORTED_API = (
     # ModelingToolkitBase: the lower half of this library. ModelingToolkit is a facade
     # over it (`@reexport using ModelingToolkitBase` plus `@import_mtkbase`), so its entire
     # public API is deliberately part of ModelingToolkit's.
+    SAVED_STATE_API...,
     Symbol("@brownian"), Symbol("@brownians"), Symbol("@component"), Symbol("@connector"),
     Symbol("@constants"), Symbol("@discretes"), Symbol("@independent_variables"),
     Symbol("@mtkbuild"), Symbol("@mtkcompile"), Symbol("@mtkcomplete"), Symbol("@named"),

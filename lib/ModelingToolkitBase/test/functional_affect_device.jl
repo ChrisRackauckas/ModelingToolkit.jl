@@ -25,6 +25,19 @@ function run_affect_kernel(::Val{affect}, state, parameters) where {affect}
     return
 end
 
+function set_discrete_kernel(parameters)
+    buf = ModelingToolkitBase.MTKParameters((), (), (parameters,), (), (), ())
+    idx = ModelingToolkitBase.ParameterIndex(ModelingToolkitBase.SciMLStructures.Discrete(), (1, 1))
+    SymbolicIndexingInterface.set_parameter!(buf, 4.0f0, idx)
+    return
+end
+
+@testset "Device discrete parameter setter" begin
+    parameters = CLArray(Float32[3])
+    @opencl global_size = 1 set_discrete_kernel(parameters)
+    @test Array(parameters) == Float32[4]
+end
+
 legacy_affect(m, o, ctx, provider) = (; x = o.value, k = m.k + 1.0f0)
 
 function extended_affect(m, o, ctx, provider, observed_at)

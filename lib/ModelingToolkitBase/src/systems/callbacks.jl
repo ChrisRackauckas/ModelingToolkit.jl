@@ -869,9 +869,10 @@ struct ExplicitAffect{DVS, PS, UF, PF, MP}
 end
 
 function (ea::ExplicitAffect)(integ)
-    capture_discrete_values!(integ, ea.mod_partitions)
+    storage = capture_discrete_values!(integ, ea.mod_partitions)
     isempty(ea.dvs_to_update) || ea.u_up!(integ)
     isempty(ea.ps_to_update) || ea.p_up!(integ)
+    confirm_discrete_write!(storage, integ, ea.mod_partitions)
     return ea.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -971,9 +972,10 @@ function (ia::ImplicitAffect)(integ)
     )
     (check_error(affsol) === ReturnCode.InitialFailure) &&
         throw(UnsolvableCallbackError(all_equations(ia.aff)))
-    capture_discrete_values!(integ, ia.mod_partitions)
+    storage = capture_discrete_values!(integ, ia.mod_partitions)
     ia.u_setter!(integ, ia.u_getter(affsol))
     ia.p_setter!(integ, ia.p_getter(affsol))
+    confirm_discrete_write!(storage, integ, ia.mod_partitions)
     return ia.reset_jumps && reset_aggregated_jumps!(integ)
 end
 
@@ -1353,8 +1355,8 @@ function generate_callback(
         role = :finalize, kwargs...
     )
 
-    initialize = isnothing(cb.initialize) ? init : InitFinalizeWrapper(init)
-    finalize = isnothing(cb.finalize) ? final : InitFinalizeWrapper(final)
+    initialize = isnothing(cb.initialize) || isnothing(init) ? SciMLBase.INITIALIZE_DEFAULT : InitFinalizeWrapper(init)
+    finalize = isnothing(cb.finalize) || isnothing(final) ? SciMLBase.FINALIZE_DEFAULT : InitFinalizeWrapper(final)
 
     saved_clock_partitions = if is_split(sys)
         get(get_index_cache(sys).callback_to_clocks, cb, ())
@@ -1412,24 +1414,54 @@ function compile_affect(
     )
     compiled = _compile_affect(aff, cb, sys; default, kwargs...)
     transformed = transform_affect(compiled, aff, cb, sys, affect_transform, role)
-    if role === :finalize && aff !== nothing && !isempty(compiled.mod_partitions)
-        return FinalizeDiscreteAffect(transformed, compiled.mod_partitions)
+    if role in (:initialize, :finalize) && aff !== nothing && transformed !== nothing
+        return DiscreteBoundaryAffect(transformed, role === :initialize, compiled.mod_partitions)
     end
     return transformed
 end
 
-struct FinalizeDiscreteAffect{F, P}
+struct DiscreteBoundaryAffect{F, P}
     affect::F
+    initializing::Bool
     partitions::P
 end
 
-function (finalize::FinalizeDiscreteAffect)(integ)
-    endpoint = if integ isa SciMLBase.DEIntegrator
-        lastindex(current_time(SciMLBase.get_sol(integ))) + 1
+function (boundary::DiscreteBoundaryAffect)(integ)
+    storage = integrator_discrete_storage(integ)
+    storage === nothing && return boundary.affect(integ)
+    previous = storage.boundary_start
+    initializing = storage.initializing
+    clocks = storage.boundary_clocks
+    # A change in a shared buffer cannot establish an initial clock sample
+    # on this solution. Require an actual initializer write or a clock save.
+    inputs = boundary.initializing ? () : boundary_inputs(storage, integ, boundary.partitions)
+    times = current_time(SciMLBase.get_sol(integ))
+    boundary.initializing || preserve_step_values!(storage, times, current_time(integ))
+    if !boundary.initializing && !isempty(storage.boundary_pending)
+        # SSAStepper appends the endpoint before calling finalizers. A clock
+        # established here can confirm that save, but not an earlier start.
+        filter!(storage.boundary_pending) do ((slot, _), _)
+            times[slot] == current_time(integ)
+        end
     end
-    result = finalize.affect(integ)
-    capture_discrete_values!(integ, finalize.partitions, endpoint)
-    return result
+    storage.boundary_clocks = BitSet()
+    storage.boundary_start = lastindex(times) + 1
+    storage.initializing = boundary.initializing
+    try
+        result = boundary.affect(integ)
+        finish_boundary_saves!(storage, integ, inputs)
+        if !boundary.initializing
+            union!(storage.finalizer_clocks, storage.boundary_clocks)
+            if !records_state_saves(integ)
+                capture_finalizer_endpoint!(storage, integ, storage.boundary_clocks)
+            end
+        end
+        return result
+    finally
+        storage.boundary_clocks = clocks
+        storage.boundary_start = previous
+        storage.initializing = initializing
+    end
 end
 
 """

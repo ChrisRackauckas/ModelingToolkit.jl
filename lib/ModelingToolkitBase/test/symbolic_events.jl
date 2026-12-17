@@ -1,6 +1,8 @@
 using ModelingToolkitBase, OrdinaryDiffEq, StochasticDiffEq, JumpProcesses, Test
 import SciMLLogging
+import Logging
 using OrdinaryDiffEqRosenbrock
+import SciMLStructures
 using SciMLStructures: canonicalize, Discrete
 using ModelingToolkitBase: SymbolicContinuousCallback,
     SymbolicDiscreteCallback,
@@ -12,6 +14,8 @@ using Symbolics
 using Symbolics: unwrap
 
 using StableRNGs
+import Sundials
+using StaticArrays: SVector
 import SciMLBase
 import DiffEqBase
 using SymbolicIndexingInterface
@@ -2306,7 +2310,9 @@ end
 include("replay_affect.jl")
 
 @testset "Discrete storage before the first save" for Time in (Float32, Float64)
-    storage = ModelingToolkitBase.TrackedDiscreteStorage((:a, :b), (1.0, 2.0), Float64, Time)
+    span = (zero(Time), one(Time))
+    storage = ModelingToolkitBase.TrackedDiscreteStorage((:a, :b), (1.0, 2.0), Float64, span)
+    @test storage.tspan === span
     @test storage.save_times === nothing
     @test fieldtype(typeof(storage), :save_times) === Union{Nothing, Vector{Time}}
     @test length(storage.positions) == 2 && all(isempty, storage.positions)
@@ -2880,6 +2886,2219 @@ end
         @test first(saved) == 1.0
         @test saved[findall(==(0.25), sol.t)] == [2.0, 3.0]
         @test (last(sol[x]), last(saved)) == (4.0, 4.0)
+    end
+    for force_save in (false, true)
+        function replace_final(affect, cb, sys; role)
+            role === :finalize || return affect
+            set_p! = SymbolicIndexingInterface.setp(sys, p)
+            return function (integ)
+                set_p!(integ, 6.0)
+                force_save && SciMLBase.savevalues!(integ, true)
+                return
+            end
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = replace_final)
+        integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test get_p(integ) == 6.0
+        @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 6.0
+    end
+end
+
+@testset "Finalizer saves bracket the $kind write" for kind in (:imperative, :explicit, :implicit)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    final = if kind === :imperative
+        ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; x = 4.0, p = 4.0); modified = (; x, p)
+        )
+    elseif kind === :explicit
+        [x ~ 4.0, p ~ 4.0]
+    else
+        [x ~ 4.0, 0 ~ p^3 + p - 68.0]
+    end
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = final, opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for (before, after, expected) in (
+            (true, 0, [2.0]), (false, 1, [4.0]), (true, 1, [2.0, 4.0]),
+            (true, 2, [2.0, 4.0, 4.0]),
+        )
+        function save_around(affect, cb, sys; role)
+            role === :finalize || return affect
+            return function (integ)
+                before && SciMLBase.savevalues!(integ, true)
+                affect(integ)
+                for _ in 1:after
+                    SciMLBase.savevalues!(integ, true)
+                end
+                return
+            end
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_around)
+        sol = solve(prob, Tsit5(); save_everystep = false, save_end = true)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test sol[x][slots] == expected
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ≈ expected
+    end
+end
+
+@testset "A successful write makes earlier saves readable inside a finalizer" for alg in (
+        Tsit5(), Sundials.CVODE_BDF(),
+    )
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false,
+        reinitializealg = SciMLBase.NoInit()
+    )
+    finish = SymbolicDiscreteCallback(
+        [0.875]; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    for direct in (false, true)
+        function check_final(affect, event, sys; role)
+            role === :finalize || return affect
+            return function (integ)
+                SciMLBase.savevalues!(integ, true)
+                first_slot = lastindex(integ.sol.t)
+                direct ? set_p!(integ, 4.0) : affect(integ)
+                SciMLBase.savevalues!(integ, true)
+                @test get_p(ModelingToolkitBase.solution_index_parameter_values(integ.sol, first_slot)) == 1.0
+                @test get_p(ModelingToolkitBase.solution_index_parameter_values(integ.sol, first_slot + 1)) == 4.0
+                return
+            end
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = check_final)
+        sol = solve(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [1.0, 4.0]
+    end
+end
+
+@testset "Finalizer setter writes remain visible between forced saves" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    tick = SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...)
+    function write!(integ, value)
+        SymbolicIndexingInterface.setu(integ, x)(integ, value)
+        SymbolicIndexingInterface.setp(integ, p)(integ, value)
+        return
+    end
+    for direct in (false, true)
+        final = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+            return direct ? write!(integ, 4.0) : (; x = 4.0, p = 4.0)
+        end
+        event = SymbolicDiscreteCallback([0.375]; finalize = final, opts...)
+        @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, event])
+        get_p = SymbolicIndexingInterface.getp(sys, p)
+        for strip in (false, true)
+            function save_writes(affect, cb, sys; role)
+                role === :finalize || return affect
+                writer = strip ? ModelingToolkitBase.without_parameter_hooks(affect) : affect
+                return function (integ)
+                    SciMLBase.savevalues!(integ, true)
+                    writer(integ)
+                    SciMLBase.savevalues!(integ, true)
+                    write!(integ, 6.0)
+                    SciMLBase.savevalues!(integ, true)
+                    write!(integ, 8.0)
+                    return
+                end
+            end
+            prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_writes)
+            integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+            sol = solve!(integ)
+            @test SciMLBase.successful_retcode(sol)
+            @test get_p(integ) == 8.0
+            slots = findall(==(0.5), sol.t)
+            @test sol[x][slots] == [2.0, 4.0, 6.0]
+            @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [2.0, 4.0, 6.0]
+        end
+    end
+end
+
+@testset "Reused solvers replay only the current finalizer writes" for buffer in (false, true),
+        tf in (0.15, 0.5)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    write_x! = SymbolicIndexingInterface.setu(sys, x)
+    write_p! = SymbolicIndexingInterface.setp(sys, p)
+    second = Ref(false)
+    function replace(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            second[] && SciMLBase.savevalues!(integ, true)
+            value = second[] ? 7.0 : 6.0
+            write_x!(integ, value)
+            write_p!(buffer ? parameter_values(integ) : integ, value)
+            if second[] || tf == 0.5
+                second[] || SciMLBase.savevalues!(integ, true)
+                SciMLBase.savevalues!(integ, true)
+            end
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, tf); affect_transform = replace)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    before, after = tf == 0.5 ? ([6.0, 6.0], [2.0, 7.0]) : ([6.0], [1.0, 7.0])
+    for expected in (before, after)
+        if second[]
+            write_p!(integ, 1.0)
+            SciMLBase.reinit!(integ)
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(tf), sol.t)
+        @test sol[x][slots] == expected
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+        second[] = true
+    end
+end
+
+@testset "A finalizer transform writes another saved clock" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0 q(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; discrete_parameters = [p], opts...),
+        SymbolicDiscreteCallback([0.25], [q ~ 3.0]; discrete_parameters = [q], opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], discrete_parameters = [p], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p, q]; discrete_events = events)
+    read_pq = SymbolicIndexingInterface.getp(sys, (p, q))
+    function save_clocks(affect, cb, sys; role)
+        role === :finalize || return affect
+        write_q! = SymbolicIndexingInterface.setp(sys, q)
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            write_q!(parameter_values(integ), 6.0)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_clocks)
+    sol = solve(prob, Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test [read_pq(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ==
+        [(4.0, 3.0), (4.0, 6.0)]
+end
+
+@testset "Finalizer saves after reinitialization with a new save time" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; finalize = [p ~ 4.0], discrete_parameters = [p],
+        initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    second = Ref(false)
+    function save_around(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            second[] && SciMLBase.savevalues!(integ, true)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_around)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    for expected in ([4.0], [7.0, 4.0])
+        if second[]
+            SciMLBase.reinit!(integ; saveat = [0.1])
+            SymbolicIndexingInterface.setp(sys, p)(integ, 7.0)
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+        second[] = true
+    end
+end
+
+@testset "Finalizer writes with new endpoint saves" for state_only in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit(), initialize_save_discretes = false)
+    final = state_only ? [x ~ 4.0] : [x ~ 4.0, p ~ 4.0]
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.75]; finalize = final, opts..., discrete_parameters = state_only ? [] : [p]),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    write_p! = SymbolicIndexingInterface.setp(sys, p)
+    second = Ref(false)
+    function save_updates(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            state_only && write_p!(integ, 4.0)
+            SciMLBase.savevalues!(integ, true)
+            if !second[]
+                write_p!(parameter_values(integ), 6.0)
+                SciMLBase.savevalues!(integ, true)
+            end
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_updates)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    for expected in ([4.0, 6.0], [2.0, 4.0])
+        if second[]
+            SciMLBase.reinit!(integ; saveat = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5])
+            write_p!(integ, 1.0)
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+        second[] = true
+    end
+end
+
+@testset "A finalizer writes through an undeclared parameter setter" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    final = ModelingToolkitBase.ImperativeAffect() do m, o, ctx, integ
+        SciMLBase.savevalues!(integ, true)
+        SymbolicIndexingInterface.setp(integ, p)(integ, 6.0)
+        SciMLBase.savevalues!(integ, true)
+        return nothing
+    end
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = final, opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    sol = solve(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [2.0, 6.0]
+end
+
+@testset "Finalizer saves on repeated solves without callback initialization" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_final(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            SciMLBase.savevalues!(integ, true)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_final)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    for (run, times) in enumerate(([], [0.05, 0.1, 0.2, 0.3, 0.4, 0.5], [0.1, 0.5], [0.1, 0.5]))
+        if run > 1
+            SymbolicIndexingInterface.setp(sys, p)(integ, 1.0)
+            SciMLBase.reinit!(integ; reinit_callbacks = false, saveat = times)
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        expected = run == 1 ? [1.0, 4.0] : [1.0, 1.0, 4.0]
+        @test sol[x][slots] == expected
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+    end
+end
+
+@testset "Selective saving preserves intermediate finalizer writes" begin
+    @variables x(t) = 1.0 [irreducible = true] y(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.35]; finalize = [p ~ 4.0], opts...),
+        SymbolicDiscreteCallback([0.45]; finalize = [p ~ 6.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0, D(y) ~ 1.0], t, [x, y], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_after(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_after)
+    for kwargs in ((;), (; save_idxs = [x, p]))
+        sol = solve(prob, Tsit5(); save_everystep = false, save_end = true, kwargs...)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [4.0, 6.0]
+    end
+end
+
+@testset "A later endpoint reuses a saved time and slot" for immutable in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    final = immutable ? [p ~ 4.0] : [x ~ 4.0, p ~ 4.0]
+    event = SymbolicDiscreteCallback(
+        [0.875], [p ~ 2.0]; finalize = final,
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_after(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = if immutable
+        ODEProblem{false}(sys, [], (0.0, 0.5); u0_constructor = SVector{1}, affect_transform = save_after)
+    else
+        ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_after)
+    end
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    for expected in ([1.0, 4.0], [1.0, 1.0, 1.0, 1.0, 4.0])
+        if length(expected) > 2
+            SymbolicIndexingInterface.setp(sys, p)(integ, 1.0)
+            SciMLBase.reinit!(integ; tf = 0.75, reinit_callbacks = false, saveat = [0.5, 0.6, 0.7])
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] == (immutable ? ones(length(expected)) : expected)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == expected
+    end
+end
+
+@testset "Continuation after a finalizer keeps the saved state and live clock" for save_end in (true, false),
+        reinit_dae in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    integ = init(prob, Tsit5(); save_everystep = false, saveat = [0.1, 0.4], save_end)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    expected = copy(sol[x])
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae, saveat = [0.6, 0.8], tstops = []
+    )
+    live = get_p(integ)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    append!(expected, (live, live))
+    save_end && push!(expected, 4.0)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == expected
+end
+
+@testset "A clock saved without its endpoint precedes the continuation" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25, 0.75], [x ~ 2.0, p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback(x < 0, [p ~ 2.0]; finalize = [x ~ 4.0, p ~ 4.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_clock(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            integ.t == 0.5 && SciMLBase.save_discretes!(integ, idx)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_clock)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = false, saveat = [0.1, 0.4])
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SymbolicIndexingInterface.setp(sys, p)(integ, 7.0)
+    SymbolicIndexingInterface.setu(sys, x)(integ, 7.0)
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae = false, saveat = [0.6, 0.65, 0.8], tstops = [0.75]
+    )
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(>=(0.6), sol.t)
+    @test sol[x][slots] == [7.0, 7.0, 7.0, 2.0, 2.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == sol[x][slots]
+end
+
+@testset "The first clock sample in a continuation leaves the old slot intact" for t0 in (0.5, 0.625)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = false)
+    step!(integ, 0.5, true)
+    SciMLBase.savevalues!(integ, true)
+    old = lastindex(integ.sol.t)
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(integ.sol, old)) == 2.0
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae = false, initialize_save = false, saveat = [0.75], tstops = []
+    )
+    SymbolicIndexingInterface.setu(sys, x)(integ, 7.0)
+    SymbolicIndexingInterface.setp(sys, p)(integ, 7.0)
+    SciMLBase.save_discretes!(integ, idx)
+    SciMLBase.savevalues!(integ, true)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slots = old:lastindex(sol.t)
+    @test sol[x][slots] ≈ [2.0, 7.0, 7.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ≈ sol[x][slots]
+end
+
+@testset "A second continuation can interrupt the first" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    finish = SymbolicDiscreteCallback(x < 0, [p ~ 2.0]; finalize = [p ~ 4.0], opts...)
+    tick = SymbolicDiscreteCallback([0.875], [x ~ 2.0, p ~ 2.0]; opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [finish, tick])
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = false)
+    @test SciMLBase.successful_retcode(solve!(integ))
+    function resume(t0, tf, value; kwargs...)
+        SciMLBase.reinit!(
+            integ, copy(integ.u); t0, tf, erase_sol = false,
+            reinit_callbacks = false, reinit_dae = false, initialize_save = false, kwargs...
+        )
+        SymbolicIndexingInterface.setu(sys, x)(integ, value)
+        SymbolicIndexingInterface.setp(sys, p)(integ, value)
+    end
+    resume(0.5, 0.75, 7.0; saveat = [0.6], tstops = [])
+    step!(integ, 0.125, true)
+    @test integ.t == 0.625
+    first_segment = lastindex(integ.sol.t)
+    resume(0.625, 1.0, 1.0; saveat = [0.7, 0.95], tstops = [0.875])
+    SciMLBase.savevalues!(integ, true)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    slots = first_segment:lastindex(sol.t)
+    @test sol[x][slots] ≈ [7.0, 1.0, 1.0, 1.0, 2.0, 2.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ≈ sol[x][slots]
+end
+
+@testset "The first tick preserves the value before an imperative alias write" for writeback in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    change = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+        @test aliases
+        data[1] = 6.0
+        writeback && return (; x = 4.0, p = 4.0)
+        SymbolicIndexingInterface.setu(integ, x)(integ, 6.0)
+        return nothing
+    end
+    tick = SymbolicDiscreteCallback(
+        [0.25], change; discrete_parameters = [p], initialize_save_discretes = false,
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    sol = solve(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = false)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.25), sol.t)
+    @test sol[x][slots] == [1.0, writeback ? 4.0 : 6.0]
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == sol[x][slots]
+end
+
+@testset "A state save cannot supply missing history during or after finalization" for fails in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    tick = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false, opts...
+    )
+    finish = SymbolicDiscreteCallback([0.875]; finalize = [x ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    replay_last(sol) = ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))
+    function save_only(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            SciMLBase.savevalues!(integ, true)
+            @test_throws ArgumentError replay_last(integ.sol)
+            fails && error("interrupted finalizer")
+            return affect(integ)
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_only)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    if fails
+        @test_throws "interrupted finalizer" solve!(integ)
+    else
+        @test SciMLBase.successful_retcode(solve!(integ))
+    end
+    @test last(integ.sol.t) == 0.5
+    @test_throws ArgumentError replay_last(integ.sol)
+end
+
+@testset "An unrelated alias write cannot change an earlier save" for alg in (Sundials.CVODE_BDF(), Tsit5())
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    tick = SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    function save_then_alias(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            SciMLBase.savevalues!(integ, true)
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            return affect(integ)
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_then_alias)
+    sol = solve(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test last(sol[x]) == 2.0
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 2.0
+end
+
+@testset "One imperative write updates both clocks before a forced save" for alg in (Sundials.CVODE_BDF(), Tsit5())
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0 q(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    p_tick = SymbolicDiscreteCallback([0.25], [p ~ 2.0]; discrete_parameters = [p], opts...)
+    q_tick = SymbolicDiscreteCallback([0.25], [q ~ 3.0]; discrete_parameters = [q], opts...)
+    write_both = ModelingToolkitBase.ImperativeAffect(modified = (; x, p, q)) do m, o, ctx, integ
+        return (; x = 4.0, p = 4.0, q = 4.0)
+    end
+    finish = SymbolicDiscreteCallback([0.375]; finalize = write_both, opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p, q]; discrete_events = [p_tick, q_tick, finish])
+    function repeat_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return affect(integ)
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = repeat_final)
+    sol = solve(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    get_pq = SymbolicIndexingInterface.getp(sys, (p, q))
+    @test last(sol[x]) == 4.0
+    @test get_pq(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == (4.0, 4.0)
+end
+
+@testset "A finalizer can save before applying the same affect again" for alg in (Sundials.CVODE_BDF(), Tsit5())
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    tick = SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    function repeat_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            affect(integ)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = repeat_final)
+    sol = solve(prob, alg; save_everystep = false, save_end = true, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol[x]) == 4.0
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 4.0
+end
+
+@testset "A clock write between two CVODE finalizer saves" for sampled in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([sampled ? 0.0625 : 0.75], [p ~ 2.0]; discrete_parameters = [p], opts...),
+        SymbolicDiscreteCallback([0.125]; finalize = [x ~ 2.0], opts...),
+        SymbolicDiscreteCallback([0.25]; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p], opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [x ~ 6.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_x = SymbolicIndexingInterface.getu(sys, x)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_outer(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            get_x(integ) == 4.0 || SciMLBase.savevalues!(integ, true)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_outer)
+    sol = solve(prob, Sundials.CVODE_BDF(); save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test sol[x][slots] == [2.0, 6.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ==
+        [sampled ? 2.0 : 1.0, 4.0]
+end
+
+@testset "A later state-only finalizer preserves the preceding clock write" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p], opts...),
+        SymbolicDiscreteCallback([0.4375]; finalize = [x ~ 6.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_then_alias(affect, event, sys; role)
+        role === :finalize && event.conditions == [0.4375] || return affect
+        return function (integ)
+            @test get_p(integ) == 4.0
+            SciMLBase.savevalues!(integ, true)
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            return affect(integ)
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_then_alias)
+    sol = solve(prob, Sundials.CVODE_BDF(); save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol[x]) == 4.0
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 4.0
+end
+
+@testset "A single forced save between alias writes" for alg in (Tsit5(), Sundials.CVODE_BDF()), before in (true, false)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit(), discrete_parameters = [p])
+    tick = SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    function save_once(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            before && SciMLBase.savevalues!(integ, true)
+            data[1] = 8.0
+            before || SciMLBase.savevalues!(integ, true)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_once)
+    sol = solve(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    i = only(findall(==(0.5), sol.t))
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) == (before ? 6.0 : 8.0)
+end
+
+@testset "Multiple forced states retain their own clock history" for alg in (Tsit5(), Sundials.CVODE_BDF())
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit(), discrete_parameters = [p])
+    tick = SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    function save_each(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            SciMLBase.savevalues!(integ, true)
+            SciMLBase.savevalues!(integ, true)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            SymbolicIndexingInterface.setu(sys, x)(integ, 6.0)
+            SciMLBase.savevalues!(integ, true)
+            data[1] = 8.0
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_each)
+    sol = solve(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test sol[x][slots] == [2.0, 2.0, 4.0, 6.0]
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_p(i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    @test read_p.(slots[1:2]) == [2.0, 2.0]
+    @test read_p(slots[3]) == 4.0
+    @test read_p(slots[4]) == 6.0
+end
+
+@testset "CVODE restarts distinguish retained and reused indices" for erase_sol in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit(), discrete_parameters = [p])
+    tick = SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    integ = init(
+        ODEProblem(sys, [], (0.0, 0.5)), Sundials.CVODE_BDF(); save_everystep = false,
+        save_start = false, save_end = true, initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SymbolicIndexingInterface.setp(sys, p)(integ, 7.0)
+    SciMLBase.reinit!(
+        integ, [7.0]; t0 = 0.5, tf = 1.0, erase_sol, saveat = [0.6, 0.8],
+        tstops = [], reinit_callbacks = false
+    )
+    SciMLBase.savevalues!(integ, true)
+    if erase_sol
+        @test isempty(integ.sol.ps[p])
+        @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(integ.sol, 1)
+        idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+        SciMLBase.save_discretes!(integ, idx)
+    end
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(>=(0.5), sol.t)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test sol[x][slots] == (erase_sol ? [7.0, 7.0, 7.0, 4.0] : [4.0, 7.0, 7.0, 7.0, 4.0])
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == sol[x][slots]
+end
+
+@testset "A plain CVODE callback saves after a symbolic finalizer" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    before = SymbolicContinuousCallback([x ~ -1.0], nothing; finalize = [x ~ 2.0], opts...)
+    write = SymbolicContinuousCallback(
+        [x ~ -2.0], nothing; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p], opts...
+    )
+    tick = SymbolicDiscreteCallback([0.25], [p ~ 2.0]; discrete_parameters = [p], opts...)
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p]; continuous_events = [before, write], discrete_events = [tick]
+    )
+    get_x = SymbolicIndexingInterface.getu(sys, x)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    function save_first(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            get_x(integ) == 2.0 && SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    callback = SciMLBase.DiscreteCallback(
+        (u, t, i) -> false, identity;
+        finalize = (c, u, t, i) -> SciMLBase.savevalues!(i, true),
+        initializealg = SciMLBase.NoInit()
+    )
+    prob = ODEProblem(sys, [], (0.0, 0.5); callback, affect_transform = save_first)
+    sol = solve(prob, Sundials.CVODE_BDF(); save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test sol[x][slots] == [2.0, 4.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [2.0, 4.0]
+end
+
+@testset "A jump solver preserves each finalizer save" for multiple in (false, true),
+        repeat_affect in (false, true), mode in (:once, :twice, :alias)
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], opts...),
+    ]
+    multiple && push!(events, SymbolicDiscreteCallback([0.4]; finalize = [p ~ 6.0], opts...))
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    expected = multiple ? 6.0 : 4.0
+    seen = Float64[]
+    function save_final(affect, cb, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            affect(integ)
+            push!(seen, get_p(integ))
+            if last(seen) == expected
+                SciMLBase.savevalues!(integ, true)
+                if mode === :alias
+                    data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+                    @test aliases
+                    data[1] = 8.0
+                end
+                mode === :once || SciMLBase.savevalues!(integ, true)
+                repeat_affect && affect(integ)
+            end
+            return
+        end
+    end
+    prob = JumpProblem(sys, [], (0.0, 0.5); aggregator = Direct(), affect_transform = save_final)
+    sol = solve(prob, SSAStepper(); save_end = false, rng = StableRNG(123))
+    @test SciMLBase.successful_retcode(sol)
+    @test seen == (multiple ? [4.0, 6.0] : [4.0])
+    @test last(sol.t) == 0.5
+    slots = findall(==(0.5), sol.t)
+    expected_values = mode === :alias ? [expected, 8.0] : fill(expected, mode === :once ? 1 : 2)
+    @test length(slots) == length(expected_values)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected_values
+end
+
+@testset "Repeated jump saves are readable at their saved index" for mode in (
+        :same, :cross, :crosswrite, :buffer, :alias, :restored,
+    )
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], opts...),
+        SymbolicDiscreteCallback([0.4375]; finalize = [n ~ 2], reinitializealg = SciMLBase.NoInit()),
+    ]
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    expected = Float64[]
+    read_at(sol, i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    function save_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            first = event.conditions == [0.375]
+            if mode === :buffer && first
+                set_p!(parameter_values(integ), 4.0)
+            else
+                affect(integ)
+            end
+            first == (mode in (:cross, :crosswrite)) && return
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            for value in (mode === :restored ? (2.0, 4.0) : (4.0, 6.0))
+                mode in (:alias, :restored) && (data[1] = value)
+                push!(expected, get_p(integ))
+                SciMLBase.savevalues!(integ, true)
+                @test read_at(integ.sol, lastindex(integ.sol.t)) == last(expected)
+            end
+            if mode === :crosswrite
+                set_p!(integ, 6.0)
+                push!(expected, get_p(integ))
+                SciMLBase.savevalues!(integ, true)
+            end
+            return
+        end
+    end
+    prob = JumpProblem(sys, [], (0.0, 0.5); aggregator = Direct(), affect_transform = save_final)
+    sol = solve(prob, SSAStepper(); save_end = false, rng = StableRNG(123))
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test length(slots) == (mode === :crosswrite ? 3 : 2)
+    @test [read_at(sol, i) for i in slots] == expected
+end
+
+@testset "A jump finalizer cannot rewrite a saved endpoint" for sampled in (false, true),
+        mode in (:alias, :sample, :delegate, :restored), nstops in 0:2
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        [sampled ? 0.25 : 0.75], [p ~ 2.0]; finalize = [p ~ 4.0],
+        discrete_parameters = [p], initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = [event])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(sol, i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    function save_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            @test get_p(integ) == (sampled ? 2.0 : 1.0)
+            @test last(integ.sol.t) == 0.5
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            mode === :sample && SciMLBase.save_discretes!(integ, SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx)
+            mode === :delegate && affect(integ)
+            if mode === :restored
+                SciMLBase.savevalues!(integ, true)
+                data[1] = sampled ? 2.0 : 1.0
+            end
+            return
+        end
+    end
+    prob = JumpProblem(sys, [], (0.0, iszero(nstops) ? 0.5 : 1.0); aggregator = Direct(), affect_transform = save_final)
+    # Termination after the pre-save leaves no automatic endpoint to append.
+    # A repeated stop also leaves the automatic save from the first visit.
+    visits = Ref(0)
+    stop = SciMLBase.DiscreteCallback(
+        (u, t, i) -> t == 0.5 && (visits[] += 1) == nstops,
+        i -> SciMLBase.terminate!(i); save_positions = (true, false)
+    )
+    opts = iszero(nstops) ? (;) : (; callback = stop, tstops = fill(0.5, nstops))
+    sol = solve(prob, SSAStepper(); save_end = true, rng = StableRNG(123), opts...)
+    @test sol.retcode == (iszero(nstops) ? SciMLBase.ReturnCode.Success : SciMLBase.ReturnCode.Terminated)
+    slots = findall(==(0.5), sol.t)
+    expected = fill(sampled ? 2.0 : 1.0, max(1, nstops))
+    mode === :restored && push!(expected, 6.0)
+    @test [read_at(sol, i) for i in slots] == expected
+end
+
+@testset "A plain jump callback saves after a symbolic finalizer" begin
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], opts...),
+    ]
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = events)
+    prob = JumpProblem(sys, [], (0.0, 0.5); aggregator = Direct())
+    plain = SciMLBase.DiscreteCallback(
+        (u, t, i) -> false, identity; finalize = (c, u, t, i) -> SciMLBase.savevalues!(i, true),
+        initializealg = SciMLBase.NoInit()
+    )
+    callback = SciMLBase.CallbackSet(prob.kwargs[:callback], plain)
+    sol = solve(prob, SSAStepper(); save_end = false, callback, merge_callbacks = false, rng = StableRNG(123))
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol.t) == 0.5
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 4.0
+end
+
+@testset "A jump finalizer preserves earlier saves" for delegate in (false, true)
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 2.0], opts...),
+    ]
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    function replace_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            SciMLBase.savevalues!(integ, true)
+            SciMLBase.savevalues!(integ, true)
+            set_p!(integ, 6.0)
+            delegate && affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = JumpProblem(sys, [], (0.0, 0.5); aggregator = Direct(), affect_transform = replace_final)
+    sol = solve(prob, SSAStepper(); save_end = false, rng = StableRNG(123))
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ==
+        [2.0, 2.0, delegate ? 2.0 : 6.0]
+end
+
+@testset "The automatic endpoint save sees a clock written only on finalization" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false,
+        reinitializealg = SciMLBase.NoInit()
+    )
+    finish = SymbolicDiscreteCallback(
+        [0.875]; finalize = [x ~ 4.0, p ~ 4.0], discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = true)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol[x]) == 4.0
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(integ) == 4.0
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 4.0
+end
+
+@testset "A regular step can save the endpoint before finalization" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), reverse in (false, true), mode in (:plain, :retain, :stop, :unscheduled), sample in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        x < 0, [x ~ 2.0, p ~ 2.0]; finalize = [x ~ 6.0, p ~ 6.0],
+        discrete_parameters = [p], initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_x! = SymbolicIndexingInterface.setu(sys, x)
+    t0, mid, tf = reverse ? (1.0, 0.5, -0.5) : (0.0, 0.5, 1.5)
+    function replace_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            mode === :unscheduled || integ.t == tf || return
+            @test last(integ.sol.t) == integ.t
+            @test get_p(integ) == 1.0
+            sample || SciMLBase.savevalues!(integ, true)
+            set_x!(integ, 6.0)
+            data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+            @test aliases
+            data[1] = 6.0
+            if sample
+                SciMLBase.save_discretes!(integ, idx)
+            else
+                SciMLBase.savevalues!(integ, true)
+            end
+            return
+        end
+    end
+    span_end = mode === :retain ? mid : mode === :stop ? tf + (tf - mid) : tf
+    prob = ODEProblem(sys, [], (t0, span_end); affect_transform = replace_final)
+    opts = alg isa Tsit5 ? (; dt = 0.25, adaptive = false) : (;)
+    if mode === :stop
+        callback = DiscreteCallback(
+            (u, t, i) -> t == tf, i -> SciMLBase.terminate!(i); save_positions = (true, false)
+        )
+        opts = (; opts..., callback, tstops = [tf])
+    elseif mode === :unscheduled
+        callback = DiscreteCallback(
+            (u, t, i) -> t != t0, i -> SciMLBase.terminate!(i); save_positions = (true, false)
+        )
+        opts = (; opts..., callback)
+    end
+    integ = init(prob, alg; save_everystep = true, save_end = true, initializealg = SciMLBase.NoInit(), opts...)
+    if mode === :unscheduled && reverse
+        SciMLBase.save_discretes!(integ, idx)
+    end
+    if mode === :retain
+        @test SciMLBase.successful_retcode(solve!(integ))
+        restart = alg isa Tsit5 ? (; reinit_dae = false) : (;)
+        SciMLBase.reinit!(
+            integ, [1.0]; t0 = mid, tf, reinit_callbacks = false, initialize_save = false, erase_sol = false,
+            saveat = Float64[], tstops = [(mid + tf) / 2], restart...
+        )
+    end
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    if mode === :unscheduled
+        @test sol.retcode == SciMLBase.ReturnCode.Terminated
+        @test min(t0, tf) < last(sol.t) < max(t0, tf)
+    end
+    slots = findall(==(mode === :unscheduled ? last(sol.t) : tf), sol.t)
+    expected = sample ? [1.0] : [1.0, 1.0, 6.0]
+    @test sol[x][slots] == expected
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+end
+
+@testset "Reusing the step buffer preserves arrays from earlier events" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t)[1:2]
+    event = SymbolicDiscreteCallback(
+        [0.25, 0.625], ModelingToolkitBase.ImperativeAffect(
+            (m, o, ctx, integ) -> (; p = -m.p); modified = (; p)
+        ); reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System(
+        [D(x) ~ 0.0], t, [x], [p]; discrete_events = [event],
+        initial_conditions = [p => [3.0, 4.0]]
+    )
+    sol = solve(ODEProblem(sys, [], (0.0, 1.0)), Tsit5(); dt = 0.125, adaptive = false)
+    @test SciMLBase.successful_retcode(sol)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    for (time, before) in ((0.25, [3.0, 4.0]), (0.625, [-3.0, -4.0]))
+        slots = findall(==(time), sol.t)
+        @test read_at(first(slots)) == before
+        @test read_at(last(slots)) == -before
+    end
+end
+
+@testset "Ordinary stops do not retain extra snapshots" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), sampled in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false,
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    stops = collect((1:32) ./ 32)
+    integ = init(
+        ODEProblem(sys, [], (0.0, 1.0)), alg; save_everystep = true, tstops = stops[1:(end - 1)]
+    )
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    sampled && SciMLBase.save_discretes!(integ, idx)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test all(in(sol.t), stops)
+    storage = ModelingToolkitBase.discrete_save_storage(sol)
+    @test all(key -> sol.t[first(key)] in (0.0, 1.0), keys(storage.slot_values))
+    @test all(key -> sol.t[first(key)] == 1.0, keys(storage.boundary_pending))
+    read_at(i) = ModelingToolkitBase.solution_index_parameter_values(sol, i)
+    if sampled
+        get_p = SymbolicIndexingInterface.getp(sys, p)
+        @test all(i -> get_p(read_at(i)) == 1.0, eachindex(sol.t))
+    else
+        @test_throws ArgumentError read_at(only(findall(==(0.5), sol.t)))
+    end
+end
+
+@testset "A shifted restart preserves the direction of the saved clock" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), reverse in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false,
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    span = reverse ? (2.0, 1.0) : (1.0, 2.0)
+    t0, tf = reverse ? (3.0, 2.5) : (0.0, 0.5)
+    opts = alg isa Tsit5 ? (; dt = 0.25, adaptive = false) : (;)
+    integ = init(ODEProblem(sys, [], span), alg; saveat = [1.5], opts...)
+    SciMLBase.save_discretes!(integ, SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slot = only(findall(==(1.5), sol.t))
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(sol) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, slot))
+    @test read_at(sol) == 1.0
+    SciMLBase.reinit!(integ, copy(integ.u); t0, tf, erase_sol = false, reinit_callbacks = false, saveat = Float64[])
+    @test read_at(integ.sol) == 1.0
+end
+
+@testset "A replacement finalizer writes through an alias" for sampled in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [sampled ? 0.25 : 0.75], [x ~ 2.0, p ~ 2.0]; finalize = [x ~ 4.0, p ~ 4.0],
+        discrete_parameters = [p], initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_x! = SymbolicIndexingInterface.setu(sys, x)
+    for (alg, mode) in (
+            (Tsit5(), :auto), (Tsit5(), :force), (Tsit5(), :delegate), (Tsit5(), :omit),
+            (Sundials.CVODE_BDF(), :auto), (Sundials.CVODE_BDF(), :force),
+        )
+        function replace_final(affect, event, sys; role)
+            role === :finalize || return affect
+            return function (integ)
+                mode === :delegate && SciMLBase.savevalues!(integ, true)
+                if mode !== :omit
+                    data, _, aliases = canonicalize(Discrete(), parameter_values(integ))
+                    @test aliases
+                    set_x!(integ, 6.0)
+                    data[1] = 6.0
+                end
+                mode === :auto || SciMLBase.savevalues!(integ, true)
+                if mode === :delegate
+                    affect(integ)
+                    SciMLBase.savevalues!(integ, true)
+                end
+                return nothing
+            end
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = replace_final)
+        sol = solve(prob, alg; save_everystep = false, save_end = true, initializealg = SciMLBase.NoInit())
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        start = sampled ? 2.0 : 1.0
+        expected = mode === :delegate ? [start, 6.0, 4.0] : mode === :omit ? [start] : [6.0]
+        @test sol[x][slots] == expected
+        if !sampled && mode === :omit
+            @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, only(slots))
+        else
+            @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+        end
+    end
+end
+
+@testset "An initializer cannot claim an omitted clock write" for mode in (:replace, :noop, :state)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    init_affect = if mode === :replace
+        [p ~ 4.0]
+    else
+        ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+            return mode === :state ? (; x = 4.0) : nothing
+        end
+    end
+    tick = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; initialize = init_affect, discrete_parameters = [p],
+        initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    function save_only(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            mode === :replace || affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_only)
+    sol = solve(prob, Tsit5(); save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    @test sol.t[2] == 0.0
+    for i in findall(iszero, sol.t)
+        @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, i)
+    end
+end
+
+@testset "Unrelated finalization cannot supply a missing clock" for declare in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    noop = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> nothing; modified = (; p))
+    tick = SymbolicDiscreteCallback(
+        [0.75], [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false,
+        initialize = declare ? noop : nothing, reinitializealg = SciMLBase.NoInit()
+    )
+    other = SymbolicDiscreteCallback(
+        x < 0, [x ~ 3.0]; finalize = [x ~ 4.0], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, other])
+    sol = solve(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))
+end
+
+@testset "An unsaved finalizer cannot create clock history after a restart" for restart in (0.5, 0.6)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    noop = ModelingToolkitBase.ImperativeAffect((m, o, ctx, integ) -> nothing; modified = (; p))
+    tick = SymbolicDiscreteCallback(
+        [2.0], [p ~ 2.0]; finalize = noop, discrete_parameters = [p],
+        initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    prob = ODEProblem(sys, [], (0.0, 0.5))
+    integ = init(prob, Tsit5(); save_everystep = false, saveat = [0.25], save_end = false)
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = restart, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae = false, saveat = [0.625, 0.75], tstops = []
+    )
+    for value in (7.0, 8.0)
+        SymbolicIndexingInterface.setp(sys, p)(integ, value)
+        SciMLBase.savevalues!(integ, true)
+    end
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    for i in findall(>=(restart), sol.t)
+        @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, i)
+    end
+end
+
+@testset "A continuation carries the last forced value until a clock sample" for sample_last in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        [0.25, 0.875], [x ~ 2.0, p ~ 2.0]; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = false)
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae = false, initialize_save = false,
+        saveat = [0.6, 0.8, 0.95], tstops = [0.875]
+    )
+    for v in (7.0, 8.0, 9.0)
+        SymbolicIndexingInterface.setu(sys, x)(integ, v)
+        SymbolicIndexingInterface.setp(sys, p)(integ, v)
+        SciMLBase.savevalues!(integ, true)
+    end
+    sample_last && SciMLBase.save_discretes!(integ, idx)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(>=(0.5), sol.t)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test sol[x][slots] == [7.0, 8.0, 9.0, 9.0, 9.0, 9.0, 2.0, 2.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == sol[x][slots]
+end
+
+@testset "Manual saves at a later restart time keep each parameter value" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    ev = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; finalize = [x ~ 4.0, p ~ 4.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [ev])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    set_x! = SymbolicIndexingInterface.setu(sys, x)
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.625, tf = 1.0, erase_sol = false,
+        reinit_callbacks = false, reinit_dae = false, initialize_save = false, saveat = [0.8], tstops = []
+    )
+    for value in (7.0, 8.0, 9.0)
+        set_x!(integ, value)
+        set_p!(integ, value)
+        SciMLBase.savevalues!(integ, true)
+    end
+    SciMLBase.save_discretes!(integ, idx)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.625), sol.t)
+    @test sol[x][slots] == [7.0, 8.0, 9.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == sol[x][slots]
+end
+
+@testset "A continuation saves the initial and final values at the same time" for write_clock in (true, false)
+    @variables x(t) = 1.0 [irreducible = true] y(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    start = if write_clock
+        ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, c, integ
+            iszero(integ.t) && return nothing
+            return (; x = 7.0, p = 7.0)
+        end
+    else
+        ModelingToolkitBase.ImperativeAffect(modified = (; x)) do m, o, c, integ
+            iszero(integ.t) && return nothing
+            return (; x = SymbolicIndexingInterface.getp(integ, p)(integ))
+        end
+    end
+    ev = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; initialize = start, finalize = [x ~ 4.0, p ~ 4.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0, D(y) ~ 1.0], t, [x, y], [p]; discrete_events = [ev])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for kwargs in ((;), (; save_idxs = [x, p])), save_end in (true, false),
+            reinit_dae in (true, false)
+        prob = ODEProblem(sys, [], (0.0, 0.5))
+        integ = init(prob, Tsit5(); save_everystep = false, save_end, kwargs...)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        SymbolicIndexingInterface.setp(integ, p)(integ, 9.0)
+        SciMLBase.reinit!(
+            integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false, reinit_dae,
+            saveat = [0.6, 0.8], tstops = []
+        )
+        live = get_p(integ)
+        @test live == (write_clock ? 7.0 : (reinit_dae ? 1.0 : 9.0))
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x][sol.t .== 0.5] == (save_end ? [4.0, live] : [live])
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+    end
+end
+
+@testset "A retained initializer and the previous finalizer can share a clock time" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    start = ModelingToolkitBase.ImperativeAffect(modified = (; p)) do m, o, c, integ
+        return iszero(integ.t) ? nothing : (; p = 9.0)
+    end
+    ev = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize = start, finalize = [p ~ 5.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [ev])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for t0 in (0.5, 0.6)
+        integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.ps[p] == [1.0, 5.0]
+        n = length(sol.t)
+        SciMLBase.reinit!(integ, copy(integ.u); t0, tf = 1.0, erase_sol = false, saveat = [0.7], tstops = [])
+        @test get_p(integ) == 9.0
+        @test integ.sol.ps[p] == [1.0, 5.0, 9.0]
+        SciMLBase.save_discretes!(integ, idx; skip_duplicates = true)
+        @test integ.sol.ps[p] == [1.0, 5.0, 9.0]
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol(0.7; idxs = p) == 9.0
+        @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, n)) == 5.0
+        @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, n + 1)) == 9.0
+    end
+end
+
+@testset "A forced state save starts a continuation at the last finalizer time" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    ev = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; finalize = [p ~ 4.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [ev])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for save_end in (false, true), save_clock in (false, true), reinit_callbacks in (false, true)
+        prob = ODEProblem(sys, [], (0.0, 0.5))
+        integ = init(prob, Tsit5(); save_everystep = false, save_end)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        SciMLBase.reinit!(
+            integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+            reinit_callbacks, reinit_dae = !save_clock, saveat = [0.6, 0.8], tstops = []
+        )
+        save_clock && SymbolicIndexingInterface.setp(integ, p)(integ, 7.0)
+        live = get_p(integ)
+        @test live == (save_clock ? 7.0 : 1.0)
+        SciMLBase.savevalues!(integ, true)
+        save_clock && SciMLBase.save_discretes!(integ, idx)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ==
+            (save_end ? [4.0, live] : [live])
+    end
+end
+
+@testset "Finalizer saves observe aliased parameter writes" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [x ~ 2.0, p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0, p ~ 4.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_x! = SymbolicIndexingInterface.setu(sys, x)
+    function replace_final(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            ps = parameter_values(integ)
+            set_x!(integ, 4.0)
+            SciMLStructures.replace!(Discrete(), ps, [4.0])
+            SciMLBase.savevalues!(integ, true)
+            data, _, aliases = canonicalize(Discrete(), ps)
+            @test aliases
+            set_x!(integ, 6.0)
+            data[1] = 6.0
+            SciMLBase.savevalues!(integ, true)
+            data[1] = 8.0
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = replace_final)
+    sol = solve(prob, Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(sol)
+    slots = findall(==(0.5), sol.t)
+    @test sol[x][slots] == [4.0, 6.0]
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [4.0, 6.0]
+end
+
+@testset "A manual save supersedes an unsaved continuation initializer" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    start = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, c, integ
+        return iszero(integ.t) ? nothing : (; x = 7.0, p = 7.0)
+    end
+    ev = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; initialize = start, finalize = [x ~ 4.0, p ~ 4.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [ev])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    integ = init(ODEProblem(sys, [], (0.0, 0.5)), Tsit5(); save_everystep = false, save_end = true)
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+        reinit_dae = false, initialize_save = false, saveat = [0.6, 0.8], tstops = []
+    )
+    @test get_p(integ) == 7.0
+    SymbolicIndexingInterface.setu(sys, x)(integ, 9.0)
+    SymbolicIndexingInterface.setp(sys, p)(integ, 9.0)
+    SciMLBase.savevalues!(integ, true)
+    SciMLBase.save_discretes!(integ, idx)
+    for finish in (false, true)
+        sol = finish ? solve!(integ) : integ.sol
+        slots = findall(==(0.5), sol.t)
+        @test sol[x][slots] == [4.0, 9.0]
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == [4.0, 9.0]
+    end
+end
+
+@testset "A preset at the start preserves a plain initializer's save" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), prior in (:unchanged, :unsampled, :delayed, :sampled)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    write = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        return (; x = 7.0, p = 7.0)
+    end
+    event = SymbolicDiscreteCallback(
+        [0.0], write; initialize_save_discretes = false, discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function save_plain(c, u, t, integ)
+        if prior === :unchanged
+            SciMLBase.savevalues!(integ, true)
+        else
+            for v in (5.0, 6.0)
+                SymbolicIndexingInterface.setu(sys, x)(integ, v)
+                SymbolicIndexingInterface.setp(sys, p)(integ, v)
+                SciMLBase.savevalues!(integ, true)
+                if prior === :sampled || (prior === :delayed && v == 6.0)
+                    SciMLBase.save_discretes!(integ, idx)
+                end
+            end
+        end
+        return
+    end
+    plain = SciMLBase.ContinuousCallback(
+        (u, t, i) -> 1.0, identity; initialize = save_plain, initializealg = SciMLBase.NoInit()
+    )
+    function sample(affect, event, sys; role)
+        role === :affect || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            SciMLBase.save_discretes!(integ, idx)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); callback = plain, affect_transform = sample)
+    sol = solve(
+        prob, alg; save_start = true, save_everystep = false, save_end = false,
+        saveat = [0.25], initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(sol)
+    expected = prior === :unchanged ? [1.0, 1.0, 7.0] : [1.0, 5.0, 6.0, 7.0]
+    @test sol[x][eachindex(expected)] == expected
+    @test sol.ps[p] == (prior === :sampled ? [5.0, 6.0, 7.0] : prior === :delayed ? [6.0, 7.0] : [7.0])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+end
+
+@testset "An erased restart takes its initial value at the new start" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), sample in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    initialize = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        return (; x = 7.0, p = 7.0)
+    end
+    event = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize, initialize_save_discretes = false, discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function save_initial(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            sample && SciMLBase.save_discretes!(integ, idx)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_initial)
+    integ = init(
+        prob, alg; save_start = true, save_everystep = false, save_end = false,
+        saveat = [0.25], initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SymbolicIndexingInterface.setp(sys, p)(integ, 6.0)
+    SciMLBase.reinit!(
+        integ, [6.0]; t0 = 0.5, tf = 1.0, erase_sol = true, reinit_callbacks = true,
+        initialize_save = false, saveat = [0.75], tstops = [],
+        (alg isa Tsit5 ? (; reinit_dae = false) : (;))...
+    )
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x] == [6.0, 7.0, 7.0]
+    @test sol.ps[p] == (sample ? [7.0] : Float64[])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+end
+
+@testset "A later initializer preserves saves from an earlier initializer" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), provider in (:integrator, :buffer), sample in (false, true), save_start in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize = [x ~ 7.0, p ~ 7.0],
+        initialize_save_discretes = false, discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function write_first(integ, parameters)
+        for v in (5.0, 6.0)
+            SymbolicIndexingInterface.setu(sys, x)(integ, v)
+            SymbolicIndexingInterface.setp(sys, p)(parameters, v)
+            SciMLBase.savevalues!(integ, true)
+            sample && SciMLBase.save_discretes!(integ, idx)
+        end
+        return
+    end
+    function transform(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            provider === :buffer && write_first(integ, parameter_values(integ))
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            SciMLBase.save_discretes!(integ, idx)
+            return
+        end
+    end
+    plain = SciMLBase.ContinuousCallback(
+        (u, t, i) -> 1.0, identity;
+        initialize = (c, u, t, i) -> write_first(i, i), initializealg = SciMLBase.NoInit()
+    )
+    prob = ODEProblem(
+        sys, [], (0.0, 0.5); affect_transform = transform,
+        callback = provider === :integrator ? plain : nothing
+    )
+    sol = solve(
+        prob, alg; save_start, save_everystep = false, save_end = false,
+        saveat = [0.25], initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][(1 + save_start):(3 + save_start)] == [5.0, 6.0, 7.0]
+    @test sol.ps[p] == (sample ? [5.0, 6.0, 7.0] : [7.0])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+end
+
+@testset "Initializer samples before and after a write preserve the start state" for alg in (
+        Tsit5(), Sundials.CVODE_BDF(),
+    )
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize = [x ~ 7.0, p ~ 7.0],
+        initialize_save_discretes = false, discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function sample(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            SciMLBase.save_discretes!(integ, idx)
+            affect(integ)
+            SciMLBase.save_discretes!(integ, idx)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = sample)
+    sol = solve(
+        prob, alg; save_start = true, save_everystep = false, save_end = false,
+        saveat = [0.25], initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(sol)
+    @test first(sol[x]) == 1.0
+    @test last(sol[x]) == 7.0
+    @test sol.ps[p] == [1.0, 7.0]
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+end
+
+@testset "A fresh initializer carries a confirmed clock into later saves" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), force in (false, true), save_start in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    initialize = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        return (; x = 7.0, p = 7.0)
+    end
+    tick = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; initialize, initialize_save_discretes = false,
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    function save_initial(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            affect(integ)
+            force && SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_initial)
+    sol = solve(
+        prob, alg; save_start, save_everystep = false, save_end = false,
+        saveat = [0.25, 0.375], initializealg = SciMLBase.NoInit()
+    )
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    @test sol.t[(end - 1):end] == [0.25, 0.375]
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in eachindex(sol.t)] == sol[x]
+end
+
+@testset "Retained restarts remember a confirmed initializer clock" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), save_start in (false, true), erase_sol in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize = [x ~ 7.0, p ~ 7.0],
+        initialize_save_discretes = false, discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    function save_initial(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            affect(integ)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_initial)
+    integ = init(
+        prob, alg; save_start, save_everystep = false, save_end = false,
+        saveat = [0.25, 0.375], initializealg = SciMLBase.NoInit()
+    )
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(sol, i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    @test read_at(sol, lastindex(sol.t)) == 7.0
+    for (start, stop, value) in ((0.375, 1.0, 7.0), (1.0, 2.0, 9.0))
+        SciMLBase.reinit!(
+            integ, copy(integ.u); t0 = start, tf = stop, erase_sol, reinit_callbacks = false,
+            initialize_save = false, saveat = [stop - 0.25, stop - 0.125], tstops = [],
+            (alg isa Tsit5 ? (; reinit_dae = false) : (;))...
+        )
+        if value == 9.0
+            SymbolicIndexingInterface.setp(sys, p)(integ, value)
+            SymbolicIndexingInterface.setu(sys, x)(integ, value)
+            SciMLBase.savevalues!(integ, true)
+        end
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test isempty(sol.ps[p])
+        @test last(sol[x]) == get_p(integ) == value
+        if erase_sol
+            @test_throws ArgumentError read_at(sol, lastindex(sol.t))
+        else
+            @test [read_at(sol, i) for i in eachindex(sol.t)] == sol[x]
+        end
+    end
+end
+
+@testset "A save at restart preserves the initializer's unsampled clock" for mode in (
+            :before, :after, :repeat, :auto, :later, :sample_before, :sample_after,
+        ), alg in (Tsit5(), Sundials.CVODE_BDF())
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    initialize = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        return iszero(integ.t) ? nothing : (; x = 7.0, p = 7.0)
+    end
+    tick = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; initialize, initialize_save_discretes = false,
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function save_initial(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            iszero(integ.t) && return affect(integ)
+            mode in (:before, :sample_before, :sample_after) && SciMLBase.savevalues!(integ, true)
+            mode === :sample_before && SciMLBase.save_discretes!(integ, idx)
+            affect(integ)
+            if mode === :sample_after
+                SymbolicIndexingInterface.setu(sys, x)(integ, 9.0)
+                SymbolicIndexingInterface.setp(sys, p)(parameter_values(integ), 9.0)
+                SciMLBase.save_discretes!(integ, idx)
+            end
+            mode in (:after, :repeat) && SciMLBase.savevalues!(integ, true)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_initial)
+    integ = init(prob, alg; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(solve!(integ))
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.625, tf = 1.0, erase_sol = false,
+        reinit_callbacks = true, initialize_save = mode === :auto, saveat = [0.75, 0.875], tstops = [],
+        (alg isa Tsit5 ? (; reinit_dae = false) : (;))...
+    )
+    mode === :repeat && SciMLBase.savevalues!(integ, true)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    if mode === :sample_before
+        @test sol.ps[p] == [1.0]
+    elseif mode === :sample_after
+        @test sol.ps[p] == [9.0]
+    else
+        @test isempty(sol.ps[p])
+    end
+    slots = findall(>=(0.625), sol.t)
+    starts = mode === :repeat ? 2 : mode === :later ? 0 : 1
+    @test sol.t[slots] == [fill(0.625, starts); 0.75; 0.875]
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    expected = if mode in (:before, :sample_before)
+        [1.0, 7.0, 7.0]
+    elseif mode === :sample_after
+        [1.0, 9.0, 9.0]
+    else
+        fill(7.0, length(slots))
+    end
+    @test sol[x][slots] == expected
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] == expected
+end
+
+@testset "An initializer requires a successful write on this solution" for mode in (:shared, :failed, :direct)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    tick = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; initialize = [p ~ 3.0], finalize = [p ~ 4.0],
+        discrete_parameters = [p], initialize_save_discretes = false, reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick])
+    reader = Ref{Any}(nothing)
+    writer = Ref{Any}(nothing)
+    write! = SymbolicIndexingInterface.setp(sys, p)
+    function replace(affect, cb, sys; role)
+        return function (integ)
+            if role === :initialize
+                if integ === reader[]
+                    if mode === :shared
+                        @test SciMLBase.successful_retcode(solve!(writer[]))
+                    elseif mode === :failed
+                        @test_throws MethodError write!(integ, "invalid")
+                    else
+                        write!(integ, 4.0)
+                    end
+                    SciMLBase.savevalues!(integ, true)
+                end
+            elseif role === :finalize
+                if integ === writer[]
+                    write!(integ, 4.0)
+                    SciMLBase.savevalues!(integ, true)
+                end
+            else
+                return affect(integ)
+            end
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = replace)
+    opts = (; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    reader[] = init(prob, Tsit5(); opts...)
+    writer[] = init(prob, Tsit5(); opts...)
+    writer[].p = reader[].p
+    SciMLBase.reinit!(
+        reader[], copy(reader[].u); t0 = 0.625, tf = 1.0, erase_sol = false,
+        reinit_callbacks = true, reinit_dae = false, initialize_save = false, saveat = [0.75], tstops = []
+    )
+    sol = solve!(reader[])
+    @test SciMLBase.successful_retcode(sol)
+    @test isempty(sol.ps[p])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(s, i) = get_p(ModelingToolkitBase.solution_index_parameter_values(s, i))
+    mode === :shared && @test read_at(writer[].sol, lastindex(writer[].sol.t)) == 4.0
+    slots = findall(>=(0.625), sol.t)
+    @test sol.t[slots] == [0.625, 0.75]
+    for i in slots
+        if mode === :direct
+            @test read_at(sol, i) == 4.0
+        else
+            @test_throws ArgumentError read_at(sol, i)
+        end
+    end
+end
+
+@testset "A later segment cannot supply the first slot's missing clock" for alg in (
+            Tsit5(), Sundials.CVODE_BDF(),
+        ), erase_first in (false, true)
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback(
+        x < 0, [p ~ 2.0]; initialize_save_discretes = false, discrete_parameters = [p],
+        reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    integ = init(
+        ODEProblem(sys, [], (0.0, 0.5)), alg; save_start = false, save_end = false,
+        save_everystep = false, initializealg = SciMLBase.NoInit()
+    )
+    opts = (;
+        reinit_callbacks = false, initialize_save = false, tstops = [],
+        (alg isa Tsit5 ? (; reinit_dae = false) : (;))...,
+    )
+    t0 = erase_first ? 0.5 : 0.0
+    if erase_first
+        SciMLBase.reinit!(integ, [1.0]; t0, tf = 1.0, erase_sol = true, saveat = Float64[], opts...)
+    end
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    read_at(sol, i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    SymbolicIndexingInterface.setu(sys, x)(integ, 5.0)
+    set_p!(integ, 5.0)
+    SciMLBase.savevalues!(integ, true)
+    @test_throws ArgumentError read_at(integ.sol, 1)
+    SciMLBase.reinit!(integ, [7.0]; t0, tf = 1.0, erase_sol = false, saveat = [0.75], opts...)
+    set_p!(integ, 7.0)
+    SciMLBase.savevalues!(integ, true)
+    SciMLBase.save_discretes!(integ, idx)
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.t == [t0, t0, 0.75]
+    @test sol[x] == [5.0, 7.0, 7.0]
+    @test sol.ps[p] == [7.0]
+    @test_throws ArgumentError read_at(sol, 1)
+    @test read_at(sol, 2) == read_at(sol, 3) == 7.0
+end
+
+@testset "The first sample of a continuation cannot fill the previous endpoint" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    start = ModelingToolkitBase.ImperativeAffect(modified = (; x, p)) do m, o, ctx, integ
+        return iszero(integ.t) ? nothing : (; x = 9.0, p = 9.0)
+    end
+    event = SymbolicDiscreteCallback(
+        [2.0], [p ~ 2.0]; initialize = start, initialize_save_discretes = false,
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [event])
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    function save_start(affect, event, sys; role)
+        role === :initialize || return affect
+        return function (integ)
+            integ.t == 0.5 && SciMLBase.savevalues!(integ, true)
+            affect(integ)
+            if integ.t == 0.5
+                SciMLBase.savevalues!(integ, true)
+                SciMLBase.save_discretes!(integ, idx)
+            end
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = save_start)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true, initializealg = SciMLBase.NoInit())
+    @test SciMLBase.successful_retcode(solve!(integ))
+    old = lastindex(integ.sol.t)
+    @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(integ.sol, old)
+    SymbolicIndexingInterface.setp(sys, p)(integ, 7.0)
+    SymbolicIndexingInterface.setu(sys, x)(integ, 7.0)
+    SciMLBase.reinit!(
+        integ, copy(integ.u); t0 = 0.5, tf = 1.0, erase_sol = false,
+        reinit_callbacks = true, reinit_dae = false, initialize_save = false, saveat = [0.75], tstops = []
+    )
+    sol = solve!(integ)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x][old:(old + 3)] == [1.0, 7.0, 9.0, 9.0]
+    @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, old)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in (old + 1):(old + 3)] == [7.0, 9.0, 9.0]
+end
+
+@testset "A shared write does not create history on a second solution" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; reinitializealg = SciMLBase.NoInit())
+    tick = SymbolicDiscreteCallback([2.0], [p ~ 2.0]; discrete_parameters = [p], initialize_save_discretes = false, opts...)
+    finish = SymbolicDiscreteCallback([0.375]; finalize = [x ~ 4.0], opts...)
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [tick, finish])
+    writer = Ref{Any}()
+    function transform(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            if integ === writer[]
+                SymbolicIndexingInterface.setp(sys, p)(integ, 4.0)
+                affect(integ)
+            else
+                @test SciMLBase.successful_retcode(solve!(writer[]))
+            end
+            SciMLBase.savevalues!(integ, true)
+            return nothing
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = transform)
+    params = (; save_everystep = false, save_end = false, initializealg = SciMLBase.NoInit())
+    reader = init(prob, Tsit5(); params...)
+    writer[] = init(prob, Tsit5(); params...)
+    writer[].p = reader.p
+    sol = solve!(reader)
+    @test SciMLBase.successful_retcode(sol)
+    @test last(sol[x]) == 1.0
+    written = writer[].sol
+    @test last(written[x]) == 4.0
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(written, lastindex(written.t))) == 4.0
+    @test_throws ArgumentError ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))
+end
+
+@testset "Overlapping finalizers with a shared parameter buffer" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    ev = SymbolicDiscreteCallback(
+        x < 0.0, [p ~ 2.0]; finalize = [p ~ 4.0],
+        discrete_parameters = [p], reinitializealg = SciMLBase.NoInit()
+    )
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = [ev])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    a = Ref{Any}()
+    inside = Channel{Nothing}(1)
+    release = Channel{Nothing}(1)
+    function transform(affect, event, sys; role)
+        role === :finalize || return affect
+        return function (integ)
+            if integ === a[]
+                put!(inside, nothing)
+                take!(release)
+            else
+                put!(release, nothing)
+                take!(inside)
+            end
+            set_p!(integ, 4.0)
+            SciMLBase.savevalues!(integ, true)
+            return
+        end
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = transform)
+    opts = (; save_everystep = false, save_end = true, initializealg = SciMLBase.NoInit())
+    a[] = init(prob, Tsit5(); opts...)
+    b = init(prob, Tsit5(); opts...)
+    b.p = a[].p
+    # Keep both finalizers open while only one task writes or saves at a time.
+    first_solve = @async solve!(a[])
+    take!(inside)
+    second_solve = @async solve!(b)
+    sol = try
+        fetch(first_solve)
+    finally
+        put!(inside, nothing)
+    end
+    @test SciMLBase.successful_retcode(fetch(second_solve))
+    @test SciMLBase.successful_retcode(sol)
+    @test get_p(ModelingToolkitBase.solution_index_parameter_values(sol, lastindex(sol.t))) == 4.0
+end
+
+@testset "A single finalizer transform can omit the callback or delegate a write" begin
+    @variables x(t) = 1.0 [irreducible = true]
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    events = [
+        SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...),
+        SymbolicDiscreteCallback([0.375]; finalize = [p ~ 4.0], opts...),
+    ]
+    @mtkcompile sys = System([D(x) ~ 0.0], t, [x], [p]; discrete_events = events)
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    for mode in (:omit, :joined, :logger, :nested_logger, :nested_task)
+        omit = mode === :omit
+        function delegate(affect, cb, sys; role)
+            role === :finalize || return affect
+            omit && return nothing
+            set_p! = SymbolicIndexingInterface.setp(sys, p)
+            return function (integ)
+                affect(integ)
+                SciMLBase.savevalues!(integ, true)
+                write!() = set_p!(integ, 6.0)
+                logged!() = Logging.with_logger(write!, Logging.ConsoleLogger(stderr))
+                if mode === :joined
+                    fetch(@async write!())
+                elseif mode === :logger
+                    logged!()
+                elseif mode === :nested_logger
+                    fetch(@async logged!())
+                else
+                    Logging.with_logger(Logging.ConsoleLogger(stderr)) do
+                        fetch(@async write!())
+                    end
+                end
+                SciMLBase.savevalues!(integ, true)
+                return
+            end
+        end
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = delegate)
+        sol = solve(prob, Tsit5(); save_everystep = false, save_end = true)
+        @test SciMLBase.successful_retcode(sol)
+        slots = findall(==(0.5), sol.t)
+        @test [get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i)) for i in slots] ==
+            (omit ? [2.0] : [4.0, 6.0])
+    end
+    function interrupt(affect, cb, sys; role)
+        role === :finalize || return affect
+        return integ -> throw(ArgumentError("stop during finalization"))
+    end
+    prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = interrupt)
+    integ = init(prob, Tsit5(); save_everystep = false, save_end = true)
+    @test_throws ArgumentError solve!(integ)
+    storage = ModelingToolkitBase.discrete_save_storage(integ.sol)
+    @test iszero(storage.boundary_start)
+    @test isempty(storage.finalizer_clocks)
+    @test !storage.resuming
+end
+
+@testset "A transform can omit a grouped continuous finalizer" begin
+    @variables x(t) = 0.0
+    @discretes p(t) = 1.0
+    opts = (; discrete_parameters = [p], reinitializealg = SciMLBase.NoInit())
+    event = SymbolicContinuousCallback([x ~ 0.125, x ~ 0.375], nothing; finalize = [p ~ 4.0], opts...)
+    tick = SymbolicDiscreteCallback([0.25], [p ~ 2.0]; opts...)
+    @mtkcompile sys = System(
+        [D(x) ~ 1.0], t, [x], [p]; continuous_events = [event], discrete_events = [tick]
+    )
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    omit(affect, cb, sys; role) = role === :finalize ? nothing : affect
+    for save_discretes in (false, true), (transform, expected) in ((nothing, 4.0), (omit, 2.0))
+        prob = ODEProblem(sys, [], (0.0, 0.5); affect_transform = transform)
+        integ = init(prob, Tsit5(); save_discretes)
+        sol = solve!(integ)
+        @test SciMLBase.successful_retcode(sol)
+        @test get_p(integ) == expected
     end
 end
 

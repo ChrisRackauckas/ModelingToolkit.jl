@@ -189,19 +189,27 @@ end
 
 @generated function _generated_writeback(
         integ, setters::NamedTuple{NS1, <:Tuple},
-        values::NamedTuple{NS2, <:Tuple}
-    ) where {NS1, NS2}
-    setter_exprs = []
+        values::NamedTuple{NS2, <:Tuple}, partitions::P
+    ) where {NS1, NS2, P}
+    setter_exprs = Expr(:block)
+    clocks = Expr(:tuple)
     for name in NS2
         if !(name in NS1)
             missing_name = "Tried to write back to $name from affect; only declared states ($NS1) may be written to."
             error(missing_name)
         end
-        push!(setter_exprs, :(setters.$name(integ, values.$name)))
+        # A declared parameter need not be returned by an imperative affect.
+        if hasfield(P, name)
+            push!(clocks.args, :(partitions.$name...))
+        end
+        push!(setter_exprs.args, :(setters.$name(integ, values.$name)))
     end
     return :(
         begin
-            $(setter_exprs...)
+            written = $clocks
+            storage = capture_discrete_values!(integ, written)
+            $setter_exprs
+            confirm_discrete_write!(storage, integ, written)
         end
     )
 end
@@ -238,7 +246,8 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
     end
     ps = copy(ps)
     time = save_times[i]
-    tspan = sol.prob.tspan
+    # Erasing a solution on reinit! can change its start time and direction.
+    tspan = storage.tspan
     reverse_time = last(tspan) < first(tspan)
     for ts_idx in partition_indices
         partition = discs[ts_idx]
@@ -255,13 +264,11 @@ function solution_index_parameter_values(sol, i, partitions = nothing)
             j -= 1
         end
 
-        val = if (snapshot = get(storage.slot_values, (i, ts_idx), nothing)) !== nothing
+        snapshot = discrete_snapshot(storage, i, ts_idx, j)
+        val = if snapshot !== nothing
             snapshot
         elseif j >= firstindex(times)
             state_values(partition, j)
-        elseif i == firstindex(save_times) && !isempty(times) &&
-                first(times) == time == first(tspan)
-            storage.initial_values[ts_idx]
         elseif isempty(times)
             throw(ArgumentError("Cannot access discrete parameters at time $time before any save"))
         else
@@ -347,7 +354,15 @@ function (observed_at::AffectObservations)(sol::SciMLBase.AbstractTimeseriesSolu
 end
 
 @inline function (fa::FunctionalAffect)(integ)
-    capture_discrete_values!(integ, fa.mod_partitions)
+    # The user function can mutate a discrete buffer in place before returning
+    # its updates, or return nothing. Preserve the pre-tick side before calling it.
+    # At a boundary, only an actual write can establish a missing history.
+    storage = integrator_discrete_storage(integ)
+    if storage !== nothing && iszero(storage.boundary_start)
+        for partitions in fa.mod_partitions
+            capture_discrete_values!(integ, partitions)
+        end
+    end
     # Read through the SII getters, so any value provider works, not just an integrator
     u = state_values(integ)
     p = parameter_values(integ)
@@ -371,7 +386,7 @@ end
     upd_vals = fa.user_affect(upd_component_array, obs_component_array, fa.ctx, integ)
     # Write back any returned values
     if !isnothing(upd_vals)
-        _generated_writeback(integ, fa.upd_funs, upd_vals)
+        _generated_writeback(integ, fa.upd_funs, upd_vals, fa.mod_partitions)
     end
     return fa.reset_jumps && reset_aggregated_jumps!(integ)
 end
@@ -680,7 +695,7 @@ function compile_functional_affect(
     return FunctionalAffect(
         user_affect, context(affect), reset_jumps,
         mod_og_val_fun, obs_fun, Val(mod_names), obs_names, upd_funs, hook_free_upd_funs,
-        discrete_timeseries_indexes(sys, mod_exprs)
+        NamedTuple{mod_names}(Tuple(discrete_timeseries_indexes(sys, sym) for sym in mod_exprs))
     )
 end
 

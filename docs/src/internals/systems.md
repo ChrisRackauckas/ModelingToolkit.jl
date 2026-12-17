@@ -151,6 +151,17 @@ ModelingToolkitBase.should_invalidate_mutable_cache_entry
 These functions are only intended to be used on flattened systems. Behavior is undefined when used on
 non-flattened systems.
 
+## Discrete parameters at saved states
+
+An initializer or finalizer can save two states at the same time with different
+parameter values. A solver extension can report each saved index as it is written
+so that a later observation uses the corresponding parameter values.
+
+```@docs
+ModelingToolkitBase.records_state_saves
+ModelingToolkitBase.save_boundary_state!
+```
+
 ## Preparation for codegen
 
 Systems have additional constraints before codegen can be done. For differential-equation-based systems
