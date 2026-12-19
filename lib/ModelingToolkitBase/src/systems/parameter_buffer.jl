@@ -1209,11 +1209,13 @@ at a single time.
 records_state_saves(integ) = false
 records_state_saves(::SciMLBase.DEIntegrator{<:JumpProcesses.SSAStepper}) = true
 
-function JumpProcesses.save_discrete_state!(::AbstractSystem, integ, i, phase)
+function JumpProcesses.save_discrete_state!(
+        ::AbstractSystem, integ, i, phase::JumpProcesses.SavePhase.T
+    )
     # A regular jump inside solve! will advance before the finalizers run.
     # Avoid copying every clock for each such step.
-    phase === :advance && return
-    return save_boundary_state!(integ, i, phase === :finalize)
+    phase === JumpProcesses.SavePhase.Advance && return
+    return save_boundary_state!(integ, i, phase === JumpProcesses.SavePhase.Finalize)
 end
 
 # Keep the entry values of clocks without a sample. Solvers without a

@@ -3941,6 +3941,45 @@ end
         [2.0, 2.0, delegate ? 2.0 : 6.0]
 end
 
+@testset "Jump saves before and during early termination" begin
+    @variables n(t)::Int = 1
+    @parameters k = 0.0
+    @discretes p(t) = 1.0
+    event = SymbolicDiscreteCallback([0.75], [p ~ 2.0]; discrete_parameters = [p])
+    jump = ModelingToolkitBase.SymbolicMassActionJump(k, [n => 1], [n => -1])
+    @mtkcompile sys = System(Equation[], t, [n], [k, p]; jumps = [jump], discrete_events = [event])
+    get_p = SymbolicIndexingInterface.getp(sys, p)
+    set_p! = SymbolicIndexingInterface.setp(sys, p)
+    prob = JumpProblem(sys, [], (0.0, 1.0); aggregator = Direct(), save_positions = (false, true))
+    function stop(u, t, integ)
+        t == 0.5 || return false
+        # The previous save advanced to a distinct stop and needed no snapshot.
+        @test last(integ.sol.t) == 0.25
+        @test isempty(ModelingToolkitBase.discrete_save_storage(integ.sol).step_values)
+        return true
+    end
+    function finish(c, u, t, integ)
+        set_p!(integ, 4.0)
+        SciMLBase.savevalues!(integ, true)
+        return
+    end
+    callback = SciMLBase.DiscreteCallback(
+        stop, i -> SciMLBase.terminate!(i); save_positions = (true, false), finalize = finish
+    )
+    integ = init(
+        prob, SSAStepper(); callback, merge_callbacks = false, tstops = [0.25, 0.5],
+        save_start = false, save_end = false, rng = StableRNG(123)
+    )
+    idx = SymbolicIndexingInterface.timeseries_parameter_index(sys, p).timeseries_idx
+    SciMLBase.save_discretes!(integ, idx)
+    solve!(integ)
+    sol = integ.sol
+    @test sol.retcode == SciMLBase.ReturnCode.Terminated
+    @test sol.t == [0.25, 0.5, 0.5]
+    read_at(i) = get_p(ModelingToolkitBase.solution_index_parameter_values(sol, i))
+    @test read_at.(eachindex(sol.t)) == [1.0, 1.0, 4.0]
+end
+
 @testset "The automatic endpoint save sees a clock written only on finalization" begin
     @variables x(t) = 1.0 [irreducible = true]
     @discretes p(t) = 1.0
